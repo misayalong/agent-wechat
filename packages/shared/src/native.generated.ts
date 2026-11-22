@@ -1157,8 +1157,8 @@ link?: LinkCard,
  */
 location?: LocationCard,
 /**
- * Recall details. Present only when the message was recalled, in which case `body` is
- * `[Message recalled]`.
+ * Recall details. For a recalled message, `body` keeps the original readable text when
+ * available and falls back to `[Message recalled]`.
  */
 recall?: NativeRecallInfo,
 /**

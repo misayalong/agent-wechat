@@ -167,7 +167,7 @@ fn application_text_share_keeps_raw_content_and_roundtrips_quotes_until_recalled
     core.apply_sync_command("one", &recall(123), "text-share-recall", "live")
         .unwrap();
     let cleared = core.message("one", id).unwrap();
-    assert_eq!(cleared["body"], "[Message recalled]");
+    assert_eq!(cleared["body"], before["body"]);
     assert_eq!(
         cleared["recall"]["replacementText"],
         "Localized recall notice"
@@ -533,7 +533,7 @@ fn unavailable_search_index_keeps_author_notice_and_suppression_pending_without_
             "{error:#}"
         );
         let value = core.message("one", &id).unwrap();
-        assert_eq!(value["body"], crate::recalls::RECALLED_BODY);
+        assert_eq!(value["body"], "Original before index cleanup");
         assert_eq!(value["senderId"], "synthetic_self");
         assert_eq!(value["direction"], "outgoing");
         assert_eq!(
@@ -581,8 +581,7 @@ fn recalled_share_redacts_structured_metadata_and_blocks_its_thumbnail() {
         .unwrap();
     let after = core.message("one", id).unwrap();
     assert!(after["link"].is_null());
-    assert_eq!(after["body"], crate::recalls::RECALLED_BODY);
-    assert!(!after.to_string().contains("Title & preview"));
+    assert_eq!(after["body"], before["body"]);
     assert!(core
         .media_assets("one", id)
         .unwrap_err()
@@ -820,7 +819,7 @@ fn sender_prefixed_group_recall_projects_once_without_creating_a_control_message
     let after = core.message("one", id).unwrap();
     assert_eq!(after["id"], before["id"]);
     assert_eq!(after["serverId"], "123");
-    assert_eq!(after["body"], crate::recalls::RECALLED_BODY);
+    assert_eq!(after["body"], "Original group message");
     assert_eq!(after["type"], 10000);
     assert_eq!(after["senderId"], "member");
     assert_eq!(after["direction"], "incoming");
@@ -849,16 +848,13 @@ fn sender_prefixed_group_recall_projects_once_without_creating_a_control_message
     core.configure_profile_format_key(&[9; 16]).unwrap();
     core.apply_sync_command("one", &control, "group-recall", "catchup")
         .unwrap();
-    assert_eq!(
-        core.message("one", id).unwrap()["body"],
-        crate::recalls::RECALLED_BODY
-    );
+    assert_eq!(core.message("one", id).unwrap()["body"], after["body"]);
     assert_eq!(recall_count(&store), 1);
 }
 
 #[test]
 fn incoming_recall_preserves_identity_and_blocks_replayed_history_quotes_and_cached_bytes() {
-    let (_temporary, store, core) = fixture();
+    let (temporary, store, core) = fixture();
     let server = u64::MAX - 1;
     let original = add(
         1,
@@ -884,7 +880,8 @@ fn incoming_recall_preserves_identity_and_blocks_replayed_history_quotes_and_cac
     let after = core.message("one", id).unwrap();
     assert_eq!(after["id"], before["id"]);
     assert_eq!(after["serverId"], server.to_string());
-    assert_eq!(after["body"], crate::recalls::RECALLED_BODY);
+    assert_eq!(after["body"], "Original private body");
+    assert_eq!(first(&core)["body"], after["body"]);
     assert_eq!(after["type"], 10000);
     assert_eq!(after["senderId"], "peer");
     assert_eq!(after["direction"], "incoming");
@@ -909,10 +906,7 @@ fn incoming_recall_preserves_identity_and_blocks_replayed_history_quotes_and_cac
         .unwrap();
     core.apply_sync_command("one", &original, "original-replay", "catchup")
         .unwrap();
-    assert_eq!(
-        core.message("one", id).unwrap()["body"],
-        crate::recalls::RECALLED_BODY
-    );
+    assert_eq!(core.message("one", id).unwrap()["body"], after["body"]);
     assert_eq!(recall_count(&store), 1);
 
     let quote=format!("<msg><appmsg><type>57</type><title>Own comment</title><refermsg><type>1</type><svrid>{server}</svrid><content>Original private body</content></refermsg></appmsg></msg>");
@@ -966,10 +960,17 @@ fn incoming_recall_preserves_identity_and_blocks_replayed_history_quotes_and_cac
         .recall_marker("one", "other", &server.to_string())
         .unwrap()
         .is_none());
+    drop(core);
+    drop(store);
+    let reopened_store = Arc::new(Store::open(&temporary.path().join("data")).unwrap());
+    let reopened = Core::new(reopened_store, None).unwrap();
+    let recovered = reopened.message("one", id).unwrap();
+    assert_eq!(recovered["body"], after["body"]);
+    assert_eq!(recovered["recall"], after["recall"]);
 }
 
 #[test]
-fn out_of_order_recall_suppresses_later_original_without_duplicate_events_or_unread() {
+fn out_of_order_recall_marks_later_original_without_duplicate_events_or_unread() {
     let (_temporary, store, core) = fixture();
     core.apply_sync_command("one", &recall(200), "early-recall", "live")
         .unwrap();
@@ -990,7 +991,7 @@ fn out_of_order_recall_suppresses_later_original_without_duplicate_events_or_unr
     )
     .unwrap();
     let value = first(&core);
-    assert_eq!(value["body"], crate::recalls::RECALLED_BODY);
+    assert_eq!(value["body"], "Late original body");
     assert_eq!(value["serverId"], "200");
     assert_eq!(recall_count(&store), 1);
     let marker = store.recall_marker("one", "peer", "200").unwrap().unwrap();
@@ -1083,10 +1084,7 @@ fn projection_failure_keeps_suppression_and_repair_never_resubmits_a_command() {
         )
         .is_err());
     assert_eq!(store.pending_recall_projections("one").unwrap(), 1);
-    assert_eq!(
-        core.message("one", &id).unwrap()["body"],
-        crate::recalls::RECALLED_BODY
-    );
+    assert_eq!(core.message("one", &id).unwrap()["body"], "Original");
     store
         .put_runtime("one", "received-cursor", b"received")
         .unwrap();
@@ -1281,6 +1279,7 @@ fn native_official_recall_outside_quote_page_is_observed_before_embedded_fallbac
         "live",
     )
     .unwrap();
+    let original = first(&core);
     let quote=b"<msg><appmsg><type>57</type><title>Current comment</title><refermsg><type>1</type><svrid>200</svrid><content>Original</content></refermsg></appmsg></msg>";
     core.apply_sync_command(
         "one",
@@ -1319,6 +1318,11 @@ fn native_official_recall_outside_quote_page_is_observed_before_embedded_fallbac
             .unwrap()["quote"]["state"],
         "recalled"
     );
+    let recalled = core
+        .message("one", original["id"].as_str().unwrap())
+        .unwrap();
+    assert_eq!(recalled["body"], crate::recalls::RECALLED_BODY);
+    assert!(recalled["recall"].is_object());
     assert_eq!(recall_count(&store), 1);
 }
 
@@ -1375,7 +1379,7 @@ fn retained_search_pages_resolve_current_recall_state_instead_of_retaining_bodie
         .pop()
         .unwrap();
     // A failed/pending projection deliberately leaves the source body intact.
-    // Neither retained views nor later reads may use it over the durable marker.
+    // History keeps the marker; a fresh keyword search still excludes the text.
     store
         .record_recall(
             "one",
@@ -1403,9 +1407,8 @@ fn retained_search_pages_resolve_current_recall_state_instead_of_retaining_bodie
     assert_eq!(next["items"][0]["body"], "search own comment");
     assert_eq!(next["items"][0]["quote"]["state"], "recalled");
     assert!(next["items"][0]["quote"]["embeddedText"].is_null());
-    assert_eq!(next["items"][1]["body"], crate::recalls::RECALLED_BODY);
+    assert_eq!(next["items"][1]["body"], "search original private body");
     assert!(next["items"][1]["recall"].is_object());
-    assert!(!next.to_string().contains("original private body"));
     assert_eq!(
         core.message("one", next["items"][0]["id"].as_str().unwrap())
             .unwrap()["quote"]["state"],
@@ -1713,7 +1716,7 @@ fn exact_message_recall_survives_removed_peer_metadata_without_masking_a_new_ser
         .peer
         .is_none());
     let recalled = core.message("one", &id).unwrap();
-    assert_eq!(recalled["body"], crate::recalls::RECALLED_BODY);
+    assert_eq!(recalled["body"], "Private original");
     assert_eq!(recalled["threadId"], "peer");
     assert_eq!(
         core.media_assets("one", &id).unwrap_err().to_string(),
@@ -1850,7 +1853,7 @@ fn settled_official_notice_is_read_on_each_api_request() {
 }
 
 #[test]
-fn unavailable_optional_author_evidence_still_returns_a_redacted_recall() {
+fn unavailable_optional_author_evidence_still_returns_the_original_body_and_recall_marker() {
     let (_temporary, store, core) = fixture();
     let original = add(1, "peer", "synthetic_self", b"private body", 123, 100);
     retain_original(&core, &store, "original-batch", original.clone());
@@ -1875,14 +1878,13 @@ fn unavailable_optional_author_evidence_still_returns_a_redacted_recall() {
     row.state = "accepted".into();
     store.save_media_job("one", &row).unwrap();
     let value = core.message("one", &id).unwrap();
-    assert_eq!(value["body"], crate::recalls::RECALLED_BODY);
+    assert_eq!(value["body"], "private body");
     assert!(value["senderId"].is_null());
     assert!(value["direction"].is_null());
     assert_eq!(
         value["recall"]["replacementText"],
         "Localized recall notice"
     );
-    assert!(!value.to_string().contains("private body"));
 }
 
 #[test]
@@ -1999,7 +2001,7 @@ fn unfiltered_history_keeps_membership_while_search_and_later_pages_resolve_cont
             )
             .unwrap();
         assert_eq!(next["items"][0]["serverId"], "124");
-        assert_eq!(next["items"][0]["body"], crate::recalls::RECALLED_BODY);
+        assert_eq!(next["items"][0]["body"], "Needle reply");
         assert_eq!(
             next["items"][0]["recall"]["replacementText"],
             "Server recall notice"

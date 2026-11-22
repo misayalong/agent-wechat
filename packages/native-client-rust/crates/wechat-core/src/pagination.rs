@@ -632,9 +632,12 @@ fn catalog_item_matches(item: &Value, terms: &[String]) -> bool {
     terms.is_empty()
         || terms.iter().all(|term| {
             CATALOG_SEARCH_FIELDS.iter().any(|key| {
-                item[*key]
-                    .as_str()
-                    .is_some_and(|v| v.to_lowercase().contains(term.as_str()))
+                let text = if *key == "body" && item["recall"].is_object() {
+                    Some(crate::recalls::RECALLED_BODY)
+                } else {
+                    item[*key].as_str()
+                };
+                text.is_some_and(|v| v.to_lowercase().contains(term.as_str()))
             })
         })
 }

@@ -737,7 +737,7 @@ response NativeMessage.quote.senderName | string, nullable | Sender's display na
 response NativeMessage.quote.serverId | string, required | WeChat's ID of the quoted message, as a string.
 response NativeMessage.quote.state | string, required, nullable | How much of the quote could be shown: `embedded` when the reply carries readable content, `missing` when it carries none, `unsupported` for a kind of message that cannot be shown as a quote, and `recalled` when the original was recalled and its content is hidden.
 response NativeMessage.quote.type | integer, required, format int32 | WeChat's numeric type of the quoted message, with the same values as `type` on a message.
-response NativeMessage.recall | object, nullable | Recall details. Present only when the message was recalled, in which case `body` is `[Message recalled]`.
+response NativeMessage.recall | object, nullable | Recall details. For a recalled message, `body` keeps the original readable text when available and falls back to `[Message recalled]`.
 response NativeMessage.recall.observedAt | string, required | When the daemon first saw the recall, as an RFC 3339 time.
 response NativeMessage.recall.recalledAt | string, nullable | When WeChat says the message was recalled, as an RFC 3339 time. Omitted when that time is not known.
 response NativeMessage.recall.replacementText | string, nullable | The notice text WeChat saved in place of the message. Omitted or null when there is none.
@@ -797,7 +797,7 @@ response NativeMessagePage.items[]<NativeMessage>.quote.senderName | string, nul
 response NativeMessagePage.items[]<NativeMessage>.quote.serverId | string, required | WeChat's ID of the quoted message, as a string.
 response NativeMessagePage.items[]<NativeMessage>.quote.state | string, required, nullable | How much of the quote could be shown: `embedded` when the reply carries readable content, `missing` when it carries none, `unsupported` for a kind of message that cannot be shown as a quote, and `recalled` when the original was recalled and its content is hidden.
 response NativeMessagePage.items[]<NativeMessage>.quote.type | integer, required, format int32 | WeChat's numeric type of the quoted message, with the same values as `type` on a message.
-response NativeMessagePage.items[]<NativeMessage>.recall | object, nullable | Recall details. Present only when the message was recalled, in which case `body` is `[Message recalled]`.
+response NativeMessagePage.items[]<NativeMessage>.recall | object, nullable | Recall details. For a recalled message, `body` keeps the original readable text when available and falls back to `[Message recalled]`.
 response NativeMessagePage.items[]<NativeMessage>.recall.observedAt | string, required | When the daemon first saw the recall, as an RFC 3339 time.
 response NativeMessagePage.items[]<NativeMessage>.recall.recalledAt | string, nullable | When WeChat says the message was recalled, as an RFC 3339 time. Omitted when that time is not known.
 response NativeMessagePage.items[]<NativeMessage>.recall.replacementText | string, nullable | The notice text WeChat saved in place of the message. Omitted or null when there is none.

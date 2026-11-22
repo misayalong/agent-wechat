@@ -3,11 +3,31 @@ use crate::{message_id, Core};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, sync::Arc};
-use wechat_profile::ProfileReader;
+use wechat_profile::{Message, ProfileReader};
 use wechat_protocol::wire::AddMessage;
 use wechat_store::RecallMarker;
 
 pub const RECALLED_BODY: &str = "[Message recalled]";
+
+fn recall_target(reader: &ProfileReader, thread: &str, server: &str) -> Result<Option<Message>> {
+    let mut messages = reader.messages_by_server_id(thread, server, None)?;
+    ensure!(messages.len() <= 1, "recall_target_ambiguous");
+    Ok(messages.pop())
+}
+
+fn retained_body_key(message: &Message) -> Result<String> {
+    Ok(format!(
+        "retained-recall-body:{}:{}:{}",
+        message_id(&message.id)?,
+        message.server_message_id.as_deref().unwrap_or_default(),
+        message.create_time,
+    ))
+}
+
+fn has_original_body(message: &Message) -> bool {
+    (1..10000).contains(&message.message_type)
+}
+
 pub(crate) struct IncomingRecall {
     pub thread: String,
     pub server: String,
@@ -405,11 +425,7 @@ impl Core {
         thread: &str,
         server: &str,
     ) -> Result<Option<(String, i64)>> {
-        let messages = reader.messages_by_server_id(thread, server, None)?;
-        ensure!(messages.len() <= 1, "recall_target_ambiguous");
-        messages
-            .into_iter()
-            .next()
+        recall_target(reader, thread, server)?
             .map(|message| Ok((message_id(&message.id)?, message.create_time)))
             .transpose()
     }
@@ -458,19 +474,60 @@ impl Core {
         marker: &RecallMarker,
         reader: &ProfileReader,
     ) -> Result<Option<String>> {
-        let messages = reader.messages_by_server_id(&marker.thread_id, &marker.server_id, None)?;
-        ensure!(messages.len() <= 1, "recall_target_ambiguous");
+        let message = recall_target(reader, &marker.thread_id, &marker.server_id)?;
+        self.recall_notice_for_target(account, marker, message.as_ref())
+    }
+
+    fn recall_notice_for_target(
+        &self,
+        account: &str,
+        marker: &RecallMarker,
+        message: Option<&Message>,
+    ) -> Result<Option<String>> {
         // Settled text is read from the official message. A receipt is only a
         // recovery input while that row is missing or unfinished.
-        if let Some(message) = messages
-            .first()
-            .filter(|message| official_recall(message).is_some())
-        {
+        if let Some(message) = message.filter(|message| official_recall(message).is_some()) {
             return Ok(Some(
                 official_notice(message).unwrap_or_else(|| RECALLED_BODY.into()),
             ));
         }
         self.retained_recall_notice(account, marker)
+    }
+
+    // Keep only what the ordinary message API could display before the official
+    // projection clears the row. The account vault binds it to this exact row
+    // and the existing journal can retry after a crash.
+    fn retain_recalled_body(
+        &self,
+        account: &str,
+        message: Message,
+        reader: &ProfileReader,
+    ) -> Result<()> {
+        let key = retained_body_key(&message)?;
+        if self.store.runtime(account, &key)?.is_some() {
+            return Ok(());
+        }
+        let own = self.profile_username(account)?;
+        let normalized = crate::profile::normalized_message(
+            account,
+            message,
+            own.as_deref(),
+            reader.generation(),
+        )?;
+        if let Some(body) = normalized["body"].as_str() {
+            let sealed = self.vault.seal(account, &key, body.as_bytes())?;
+            self.store.put_runtime(account, &key, &sealed)?;
+        }
+        Ok(())
+    }
+
+    fn retained_recalled_body(&self, account: &str, message: &Message) -> Result<Option<String>> {
+        let key = retained_body_key(message)?;
+        let Some(sealed) = self.store.runtime(account, &key)? else {
+            return Ok(None);
+        };
+        let body = self.vault.open_record(account, &key, &sealed)?;
+        Ok(Some(std::str::from_utf8(&body)?.to_owned()))
     }
     pub(crate) fn recall_preview(&self, account: &str, marker: &RecallMarker) -> Result<String> {
         Ok(self
@@ -517,7 +574,15 @@ impl Core {
     ) -> Result<()> {
         self.store
             .begin_recall_projection(account, &marker.thread_id, &marker.server_id)?;
-        let notice = self.recall_projection_notice(account, marker)?;
+        let notice = {
+            let reader = self.profile_reader(account)?;
+            let message = recall_target(&reader, &marker.thread_id, &marker.server_id)?;
+            let notice = self.recall_notice_for_target(account, marker, message.as_ref())?;
+            if let Some(message) = message.filter(has_original_body) {
+                self.retain_recalled_body(account, message, &reader)?;
+            }
+            notice
+        };
         let notice = notice
             .as_deref()
             .or(transient_notice)
@@ -827,6 +892,18 @@ impl Core {
         } else {
             None
         };
+        let (original_body_is_live, retained_body) = match recalled.as_ref() {
+            Some(marker) if has_original_body(&msg) => {
+                // An unbound marker may cover multiple provisional rows. Keep
+                // the placeholder until the original row is identified.
+                let exact_row = marker.source_created_at == Some(msg.create_time)
+                    && msg.server_message_id.as_deref() == Some(marker.server_id.as_str())
+                    && marker.message_id.as_deref() == Some(message_id(&msg.id)?.as_str());
+                (exact_row, None)
+            }
+            Some(_) => (false, self.retained_recalled_body(account, &msg)?),
+            None => (false, None),
+        };
         let mut value = crate::profile::normalized_message(account, msg, own, reader.generation())?;
         if let Some(marker) = recalled {
             value["threadId"] = json!(marker.thread_id);
@@ -842,7 +919,12 @@ impl Core {
                     } else {
                         "incoming"
                     }));
-            value["body"] = json!(RECALLED_BODY);
+            let body = if original_body_is_live {
+                value["body"].as_str()
+            } else {
+                retained_body.as_deref()
+            };
+            value["body"] = json!(body.unwrap_or(RECALLED_BODY));
             value["quote"] = Value::Null;
             value["link"] = Value::Null;
             if let Some(object) = value.as_object_mut() {

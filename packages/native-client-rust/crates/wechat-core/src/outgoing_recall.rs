@@ -648,7 +648,7 @@ mod tests {
         let after = core.message("one", &id).unwrap();
         assert_eq!(after["id"], before["id"]);
         assert_eq!(after["serverId"], before["serverId"]);
-        assert_eq!(after["body"], crate::recalls::RECALLED_BODY);
+        assert_eq!(after["body"], before["body"]);
         for key in ["first", "other-key"] {
             let (again, created) = core
                 .admit_message_recall("one", &id, &u64::MAX.to_string(), key)
@@ -857,7 +857,7 @@ mod tests {
         assert_eq!(done.result["profileProjection"], "pending");
         assert_eq!(
             core.message("one", &id).unwrap()["body"],
-            crate::recalls::RECALLED_BODY
+            "Synthetic own text"
         );
         store
             .put_runtime("one", "profile-write-binding", &binding)

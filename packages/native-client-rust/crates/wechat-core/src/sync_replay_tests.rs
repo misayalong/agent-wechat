@@ -329,6 +329,7 @@ async fn replay_masks_already_staged_recalls_before_releasing_the_writer() {
             (
                 row["serverId"].as_str().unwrap().to_owned(),
                 row["id"].as_str().unwrap().to_owned(),
+                row["body"].as_str().unwrap().to_owned(),
             )
         })
         .collect();
@@ -353,15 +354,14 @@ async fn replay_masks_already_staged_recalls_before_releasing_the_writer() {
         let _guard = tokio::runtime::Handle::current().block_on(core.lock_account("one"))?;
         assert_eq!(committed_events(core), 2 + SYNC_REPLAY_CHUNK_SIZE);
         assert_eq!(core.store.pending_sync_count("one")?, 2);
-        for (server, id) in &targets {
+        for (server, id, body) in &targets {
             let marker = core.store.recall_marker("one", "peer", server)?.unwrap();
             assert!(marker.awaits_sync_command());
             assert_eq!(marker.message_id.as_deref(), Some(id.as_str()));
 
             let message = core.message("one", id)?;
-            assert_eq!(message["body"], "[Message recalled]");
+            assert_eq!(message["body"], body.as_str());
             assert_eq!(message["recall"]["replacementText"], "Fixture recall");
-            assert!(!message.to_string().contains("Private body"));
         }
         assert!(
             !core
@@ -530,7 +530,13 @@ async fn replay_defers_an_ambiguous_recall_until_its_source_is_unique() {
         assert_eq!(copies.len(), 2);
         for copy in copies {
             let visible = core.message("one", &crate::message_id(&copy.id)?)?;
-            assert_eq!(visible["body"], "[Message recalled]");
+            let expected = if copy.id.database == business {
+                "Replay text"
+            } else {
+                "[Message recalled]"
+            };
+            assert_eq!(visible["body"], expected);
+            assert!(visible["recall"].is_object());
         }
         let thread = reader
             .threads(&Default::default())?
@@ -607,7 +613,7 @@ async fn replay_defers_an_ambiguous_recall_until_its_source_is_unique() {
     assert_eq!(recalls[0].data["serverId"], target);
     assert_eq!(
         core.message("one", &original_id).unwrap()["body"],
-        "[Message recalled]"
+        "Replay text"
     );
     let last_cursor = events.last().unwrap().cursor.parse().unwrap();
     assert_eq!(
@@ -704,10 +710,7 @@ async fn staged_recall_resumes_after_restart_and_emits_once_after_the_original_c
     assert_eq!(recalls[0].data["serverId"], "100");
     assert_eq!(recalls[0].data["observedAt"], marker.observed_at);
     let id = recalls[0].data["messageId"].as_str().unwrap();
-    assert_eq!(
-        recovered.message("one", id).unwrap()["body"],
-        "[Message recalled]"
-    );
+    assert_eq!(recovered.message("one", id).unwrap()["body"], "Replay text");
     let native = recovered
         .profile_reader("one")
         .unwrap()

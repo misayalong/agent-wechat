@@ -61,8 +61,8 @@ pub struct NativeMessage {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub location: Option<wechat_core::LocationCard>,
-    /// Recall details. Present only when the message was recalled, in which case `body` is
-    /// `[Message recalled]`.
+    /// Recall details. For a recalled message, `body` keeps the original readable text when
+    /// available and falls back to `[Message recalled]`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub recall: Option<NativeRecallInfo>,
