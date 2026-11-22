@@ -1,5 +1,22 @@
 # @agent-wechat/desktop
 
+## 3.0.0-beta.1
+
+### Minor Changes
+
+- [#660](https://github.com/thisnick/agent-wechat/pull/660) [`7c2fa97`](https://github.com/thisnick/agent-wechat/commit/7c2fa97ac5569d66336e87a5280eafe536a69067) Thanks [@thisnick](https://github.com/thisnick)! - Support downloading Enterprise WeChat (WeCom) encrypted HTTP media (`tpurl`, `tphdurl`, `tpthumburl`, `tpvideourl`) for images, files, videos, stickers, quoted WeCom stickers, and `@im.chatroom` external groups (including live sync projection).
+
+### Patch Changes
+
+- [#654](https://github.com/thisnick/agent-wechat/pull/654) [`cb66b2f`](https://github.com/thisnick/agent-wechat/commit/cb66b2f41cc87b195d3b0a5266c8f30a7fa3668e) Thanks [@thisnick](https://github.com/thisnick)! - Match the gap between the voice and video call buttons in the chat header to the rest of the header toolbar across desktop, narrow, and compact layouts. Also drain all ready nonblocking PulseAudio mainloop events per audio poll on Linux so multiplexed capture and playback do not stall into playback queue overflows.
+
+- [#656](https://github.com/thisnick/agent-wechat/pull/656) [`69b4718`](https://github.com/thisnick/agent-wechat/commit/69b47185d9980ef1a9fb40c722727a2d11048ef0) Thanks [@thisnick](https://github.com/thisnick)! - Chinese: use state wording (`麦克风已开`, `摄像头已开`, `摄像头已关`, `扬声器已关`) for call device toggles and status labels instead of action verbs (`开启…`/`关闭…`), and translate the contact/search `Message` action button as `发消息`.
+
+- [#659](https://github.com/thisnick/agent-wechat/pull/659) [`7e7e3ba`](https://github.com/thisnick/agent-wechat/commit/7e7e3bab2f4b4921cd5e7c32bb4b4ee7c8fd84e4) Thanks [@thisnick](https://github.com/thisnick)! - Add a non-intrusive two-step feedback and GitHub star prompt in the client UI after 3 distinct active days and 15 sent messages once the window is idle, along with permanent Star on GitHub and Report an issue links in Settings. The issue link opens the bug report template pre-filled with the app version and platform only.
+
+- Updated dependencies [[`e70b27a`](https://github.com/thisnick/agent-wechat/commit/e70b27ae1286fcdae13a79cce1b54908e8acacf1), [`cb66b2f`](https://github.com/thisnick/agent-wechat/commit/cb66b2f41cc87b195d3b0a5266c8f30a7fa3668e), [`69b4718`](https://github.com/thisnick/agent-wechat/commit/69b47185d9980ef1a9fb40c722727a2d11048ef0), [`7e7e3ba`](https://github.com/thisnick/agent-wechat/commit/7e7e3bab2f4b4921cd5e7c32bb4b4ee7c8fd84e4)]:
+  - @agent-wechat/client-ui@0.7.0-beta.1
+
 ## 3.0.0-beta.0
 
 ### Minor Changes
