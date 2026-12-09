@@ -113,7 +113,7 @@ async fn present(
         .response(
             reqwest::Method::GET,
             &query(
-                r.path(&format!("operations/{}/qr", encode(id)))?,
+                r.path(&format!("account-operations/{}/qr", encode(id)))?,
                 &[("generation", Some(generation.to_string()))],
             ),
             None,
@@ -144,12 +144,7 @@ async fn present(
             .parent()
             .context("client config directory missing")?
             .join("qr");
-        std::fs::create_dir_all(&directory)?;
-        let metadata = std::fs::symlink_metadata(&directory)?;
-        if !metadata.is_dir() || !wechat_platform::owned_path(&directory)? {
-            bail!("QR output directory must be owned by this user");
-        }
-        wechat_platform::protect_path(&directory, true)?;
+        ensure_private_user_dir(&directory, "QR output directory")?;
         directory.join(format!(
             "{:x}-{generation}.png",
             Sha256::digest(id.as_bytes())
@@ -183,7 +178,7 @@ pub async fn qr(
     json: bool,
 ) -> Result<Value> {
     let operation = r
-        .get(&r.path(&format!("operations/{}", encode(id)))?)
+        .get(&r.path(&format!("account-operations/{}", encode(id)))?)
         .await?;
     let generation = operation["result"]["qrGeneration"]
         .as_u64()
@@ -237,12 +232,7 @@ pub async fn login(r: &Remote, settings: &settings::File, options: Options) -> R
         .parent()
         .context("client config directory missing")?
         .join("login-receipts");
-    std::fs::create_dir_all(&directory)?;
-    let meta = std::fs::symlink_metadata(&directory)?;
-    if !meta.is_dir() || !wechat_platform::owned_path(&directory)? {
-        bail!("login receipt directory must be owned by this user");
-    }
-    wechat_platform::protect_path(&directory, true)?;
+    ensure_private_user_dir(&directory, "login receipt directory")?;
     let receipt_path = directory.join(format!(
         "{:x}.json",
         Sha256::digest(format!("{}\0{}\0{key}", r.base, r.account()?).as_bytes())
@@ -260,7 +250,7 @@ pub async fn login(r: &Remote, settings: &settings::File, options: Options) -> R
         private_output(&receipt_path, &serde_json::to_vec(&receipt)?)?;
     }
     let mut operation = if let Some(id) = receipt["operationId"].as_str() {
-        r.get(&r.path(&format!("operations/{}", encode(id)))?)
+        r.get(&r.path(&format!("account-operations/{}", encode(id)))?)
             .await?
     } else {
         r.request(
@@ -326,8 +316,8 @@ pub async fn login(r: &Remote, settings: &settings::File, options: Options) -> R
         }
         awaiting_approval = needs_approval;
         let next = tokio::select! {
-            _=tokio::signal::ctrl_c()=>{let cancellation=tokio::time::timeout(Duration::from_secs(3),r.request(reqwest::Method::DELETE,&r.path(&format!("operations/{}",encode(&id)))?,None,None)).await;match cancellation{Ok(Ok(value))=>{operation=value;operation["cancellationConfirmed"]=json!(true);},_=>{operation["cancellationConfirmed"]=json!(false);}}operation["clientInterrupted"]=json!(true);operation["receiptPath"]=json!(receipt_path);set_exit(130);return Ok(operation);},
-            result=async{tokio::time::sleep(Duration::from_millis(500)).await;r.get(&r.path(&format!("operations/{}",encode(&id)))?).await}=>result
+            _=tokio::signal::ctrl_c()=>{let cancellation=tokio::time::timeout(Duration::from_secs(3),r.request(reqwest::Method::DELETE,&r.path(&format!("account-operations/{}",encode(&id)))?,None,None)).await;match cancellation{Ok(Ok(value))=>{operation=value;operation["cancellationConfirmed"]=json!(true);},_=>{operation["cancellationConfirmed"]=json!(false);}}operation["clientInterrupted"]=json!(true);operation["receiptPath"]=json!(receipt_path);set_exit(130);return Ok(operation);},
+            result=async{tokio::time::sleep(Duration::from_millis(500)).await;r.get(&r.path(&format!("account-operations/{}",encode(&id)))?).await}=>result
         };
         let qr_path = operation.get("qrPath").cloned();
         operation = next?;

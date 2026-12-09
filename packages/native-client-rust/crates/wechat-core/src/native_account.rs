@@ -1,6 +1,7 @@
 //! Core keeps persistence and policy; NativeClient is the sole live account owner.
 use super::*;
 use crate::async_bridge::block_on;
+use wechat_error::codes;
 use wechat_protocol::{AccountPersistence, AsyncAccountRequest, NativeClient};
 
 pub(super) struct BoundUpstream {
@@ -34,14 +35,14 @@ impl AccountPersistence for PersistAccount {
         let expected = self
             .store
             .runtime(&self.account, "account-state")?
-            .context("auth_required")?;
+            .context(codes::AUTH_REQUIRED)?;
         let stored = core
             .vault
             .open_record(&self.account, "account-state", &expected)?;
         let previous = zeroize::Zeroizing::new(serde_json::to_vec(previous)?);
         anyhow::ensure!(
             stored.as_slice() == previous.as_slice(),
-            "session_superseded"
+            codes::SESSION_SUPERSEDED
         );
         core.check_state_profile(&self.account, accepted)?;
         core.prepare_call_authorization(&self.account, accepted)?;
@@ -70,7 +71,7 @@ impl Core {
     ) -> Result<NativeClient> {
         anyhow::ensure!(
             self.upstream.uses_account_owner(),
-            "unsupported_simulator_operation"
+            codes::UNSUPPORTED_SIMULATOR_OPERATION
         );
         let mut owners = self
             .native_accounts
@@ -88,10 +89,9 @@ impl Core {
         }
         anyhow::ensure!(
             self.store.runtime(account, "logged-out")?.is_none(),
-            "auth_required"
+            codes::AUTH_REQUIRED
         );
-        let state = self.state_unfenced(account)?;
-        self.check_state_profile(account, &state)?;
+        let state = self.checked_saved_state(account)?;
         let persistence = Arc::new(PersistAccount {
             store: self.store.clone(),
             shared: Arc::downgrade(&self.shared),
@@ -210,7 +210,7 @@ impl Core {
             if let Some(Some(client)) = owners.get(account) {
                 anyhow::ensure!(
                     client.account_status()?.lifecycle == wechat_protocol::AccountLifecycle::Active,
-                    "session_superseded"
+                    codes::SESSION_SUPERSEDED
                 );
             }
         }
@@ -222,7 +222,7 @@ impl Core {
         let stored_bytes = zeroize::Zeroizing::new(serde_json::to_vec(&stored)?);
         anyhow::ensure!(
             current_bytes.as_slice() == stored_bytes.as_slice(),
-            "session_superseded"
+            codes::SESSION_SUPERSEDED
         );
         let mut current_without_cookie = current.clone();
         let mut returned = returned.clone();
@@ -234,7 +234,7 @@ impl Core {
         let returned_bytes = zeroize::Zeroizing::new(serde_json::to_vec(&returned)?);
         anyhow::ensure!(
             current_bytes.as_slice() == returned_bytes.as_slice(),
-            "session_superseded"
+            codes::SESSION_SUPERSEDED
         );
         Ok(Some(current))
     }
@@ -247,7 +247,7 @@ impl Core {
         let transport = self
             .upstream
             .protocol_transport()
-            .context("unsupported_simulator_operation")?;
+            .context(codes::UNSUPPORTED_SIMULATOR_OPERATION)?;
         crate::upstream::media::NativeMediaTransport::new(config, &transport)
     }
 
@@ -332,17 +332,55 @@ impl crate::upstream::Upstream for BoundUpstream {
     forward!(heartbeat(cursor: &[u8]) -> wechat_protocol::Heartbeat => heartbeat);
     forward!(group_mutation_raw(request: &wechat_protocol::GroupRpc) -> Vec<u8> => group_mutation_raw);
     forward!(group_detail_raw(room: &str) -> Vec<u8> => group_detail_raw);
+    forward!(group_qr_code_raw(room: &str) -> Vec<u8> => group_qr_code_raw);
+    forward!(resolve_web_a8key(
+        request: &wechat_protocol::webview_a8key::WebA8KeyRequest
+    ) -> wechat_protocol::webview_a8key::WebA8KeyResponse => resolve_web_a8key);
     forward!(contact_rpc_raw(request: &wechat_protocol::ContactRpc) -> Vec<u8> => contact_rpc_raw);
     forward!(lookup_room_raw(room: &str, version: u32) -> Vec<u8> => lookup_room_raw);
     forward!(lookup_room_receipt(room: &str, version: u32) -> wechat_protocol::MetadataReply<wechat_protocol::RoomRoster> => lookup_room_receipt);
     forward!(lookup_contacts_raw(ids: &[String]) -> Vec<u8> => lookup_contacts_raw);
     forward!(lookup_openim_contact_raw(username: &str, room: Option<&str>, ticket: Option<&str>) -> Vec<u8> => lookup_openim_contact_raw);
     forward!(contact_sync(cursor: &[u8], message_cursor: &[u8], continuation: bool) -> wechat_protocol::contact_sync::ContactSyncBatch => contact_sync);
+    forward!(favorites_info() -> wechat_protocol::favorites::FavoritesInfo => favorites_info);
+    forward!(favorites_sync_page(
+        selector: wechat_protocol::favorites::FavoriteSyncSelector,
+        key: &[u8],
+        scene: wechat_protocol::favorites::FavoriteSyncScene
+    ) -> wechat_protocol::favorites::FavoriteSyncPage => favorites_sync_page);
+    forward!(favorites_batch_get(ids: &[u32]) -> wechat_protocol::favorites::FavoriteBatch => favorites_batch_get);
+    fn moments(
+        &self,
+        state: &mut AccountState,
+        request: &crate::moments_upstream::MomentsRequest,
+    ) -> Result<crate::moments_upstream::MomentsReply> {
+        mirror(&self.client, state, async |scoped| {
+            request.send(scoped).await
+        })
+    }
+    forward!(favorites_delete(ids: &[u32]) -> wechat_protocol::favorites::FavoriteChangeReply => favorites_delete);
+    forward!(favorites_bind_tags(bindings: &[wechat_protocol::favorites::FavoriteTagBinding]) -> wechat_protocol::favorites::FavoriteChangeReply => favorites_bind_tags);
+    forward!(favorites_rename_tags(renames: &[wechat_protocol::favorites::FavoriteTagRename]) -> wechat_protocol::favorites::FavoriteChangeReply => favorites_rename_tags);
+    forward!(favorites_delete_tags(ids: &[u32]) -> wechat_protocol::favorites::FavoriteChangeReply => favorites_delete_tags);
+    forward!(favorites_add(request: &wechat_protocol::favorites::FavoriteAddRequest) -> wechat_protocol::favorites::FavoriteAddReply => favorites_add);
+    forward!(favorites_touch(id: u32, update_time: u32) -> wechat_protocol::favorites::FavoriteTouchReply => favorites_touch);
+    forward!(favorites_check_fast_upload(checks: &[wechat_protocol::favorites::FavoriteFastUploadCheck]) -> Vec<wechat_protocol::favorites::FavoriteFastUploadResult> => favorites_check_fast_upload);
     forward!(download_voice(server_id: u64, length: u32, offset: u32) -> wechat_protocol::VoiceChunk => download_voice_chunk);
     forward!(download_app_attach(request: &wechat_protocol::AppAttachRequest) -> wechat_protocol::AppAttachChunk => download_app_attach_chunk);
     forward!(notify_read(request: &wechat_protocol::SessionReadNotification) -> wechat_protocol::SessionReadReply => notify_read_session);
     forward!(send_share(destination: &str, client_id: &str, created_at: u32, content: &str) -> wechat_protocol::media_send::MediaSendResult => send_share);
     forward!(send_quote(destination: &str, client_id: &str, created_at: u32, content: &str, source: Option<&str>) -> wechat_protocol::media_send::MediaSendResult => send_quote);
+    fn send_app_msg_with_source(
+        &self,
+        state: &mut AccountState,
+        params: &wechat_protocol::forward::AppMsgSendParams,
+        msg_source: Option<&str>,
+    ) -> Result<(wechat_protocol::media_send::MediaSendResult, Option<u32>)> {
+        let reply = mirror(&self.client, state, async |request| {
+            request.send_app_msg_with_source(params, msg_source).await
+        })?;
+        Ok((reply.result, reply.server_create_time))
+    }
 
     fn send_text(
         &self,
@@ -406,6 +444,64 @@ impl crate::upstream::Upstream for BoundUpstream {
                     before_submit,
                 )
                 .await
+        })
+    }
+    fn send_contact_card(
+        &self,
+        state: &mut AccountState,
+        destination: &str,
+        content: &str,
+        msg_type: u32,
+        created_at: u32,
+        client_message_id: u32,
+    ) -> Result<wechat_protocol::TextSendResult> {
+        mirror(&self.client, state, async |request| {
+            request
+                .send_contact_card_guarded(
+                    destination,
+                    content,
+                    msg_type,
+                    created_at,
+                    client_message_id,
+                    || Ok(()),
+                )
+                .await
+        })
+    }
+    fn send_location(
+        &self,
+        state: &mut AccountState,
+        destination: &str,
+        content: &str,
+        created_at: u32,
+        client_message_id: u32,
+    ) -> Result<wechat_protocol::TextSendResult> {
+        mirror(&self.client, state, async |request| {
+            request
+                .send_location_guarded(destination, content, created_at, client_message_id, || {
+                    Ok(())
+                })
+                .await
+        })
+    }
+    fn send_pat(
+        &self,
+        state: &mut AccountState,
+        chat: &str,
+        patted: &str,
+        client_id: &str,
+    ) -> Result<wechat_protocol::pat::SendPatResponse> {
+        mirror(&self.client, state, async |request| {
+            request.send_pat(chat, patted, client_id).await
+        })
+    }
+    fn send_app_msg(
+        &self,
+        state: &mut AccountState,
+        params: &wechat_protocol::forward::AppMsgSendParams,
+    ) -> Result<wechat_protocol::media_send::MediaSendResult> {
+        mirror(&self.client, state, async |request| {
+            request.send_app_msg_guarded(params, || Ok(())).await
         })
     }
     fn renew_session(&self, _state: &AccountState, computer_name: &str) -> Result<AccountState> {

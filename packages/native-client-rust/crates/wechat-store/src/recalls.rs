@@ -4,6 +4,7 @@ use crate::*;
 use rusqlite::OptionalExtension;
 use serde_json::json;
 use std::collections::BTreeSet;
+use wechat_error::codes;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -58,12 +59,20 @@ fn control_key(thread: &str, server: &str) -> Result<String> {
                 .map(|n| n.to_string())
                 .as_deref()
                 == Some(server),
-        "invalid_recall_identity"
+        codes::INVALID_RECALL_IDENTITY
     );
     Ok(format!(
         "recall-control:{:x}",
         Sha256::digest(serde_json::to_vec(&(thread, server))?)
     ))
+}
+
+/// How a recall marker is written: staged to mask reads before its sync
+/// command is replayed, and whether the recall deletes its target row.
+#[derive(Clone, Copy)]
+struct RecallWrite {
+    mask_only: bool,
+    removes_row: bool,
 }
 
 impl Store {
@@ -74,7 +83,7 @@ impl Store {
         account: &str,
         targets: &[(String, String)],
     ) -> Result<BTreeSet<(String, String)>> {
-        anyhow::ensure!(targets.len() <= 200, "invalid_recall_query");
+        anyhow::ensure!(targets.len() <= 200, codes::INVALID_RECALL_QUERY);
         for (thread, server) in targets {
             control_key(thread, server)?;
         }
@@ -116,7 +125,7 @@ impl Store {
         self.control(account, |db| {
             let mut query = db.prepare(&format!("SELECT {COLUMNS} FROM message_recalls WHERE message_id=?1 AND source_created_at=?2 LIMIT 2"))?;
             let rows = query.query_map(params![message,created], marker)?.collect::<rusqlite::Result<Vec<_>>>()?;
-            if rows.len()>1 {bail!("recall_source_identity_ambiguous");}
+            if rows.len()>1 {bail!(codes::RECALL_SOURCE_IDENTITY_AMBIGUOUS);}
             Ok(rows.into_iter().next())
         })
     }
@@ -152,7 +161,7 @@ impl Store {
     /// Track an attempted local recall write until its profile changes finish.
     pub fn begin_recall_projection(&self, account: &str, thread: &str, server: &str) -> Result<()> {
         self.control(account, |db| {
-            anyhow::ensure!(db.execute("UPDATE message_recalls SET projection_state='pending' WHERE thread_id=?1 AND server_id=?2",params![thread,server])? == 1,"recall_marker_missing");
+            anyhow::ensure!(db.execute("UPDATE message_recalls SET projection_state='pending' WHERE thread_id=?1 AND server_id=?2",params![thread,server])? == 1,codes::RECALL_MARKER_MISSING);
             Ok(())
         })
     }
@@ -176,9 +185,12 @@ impl Store {
             recalled_at,
             origin,
             None,
+            false,
         )
     }
     /// Record a confirmed recall and retain any notice via its sealed control receipt.
+    /// `removes_row` says the recall deletes its target row (a pat), which the
+    /// first `message.recalled` event reports as `removed: true`.
     #[allow(clippy::too_many_arguments)]
     pub fn record_recall_with_control(
         &self,
@@ -190,6 +202,7 @@ impl Store {
         recalled_at: Option<i64>,
         origin: &str,
         control: Option<RecallControl<'_>>,
+        removes_row: bool,
     ) -> Result<RecallMarker> {
         self.write_recall_marker(
             account,
@@ -200,7 +213,10 @@ impl Store {
             recalled_at,
             origin,
             control,
-            false,
+            RecallWrite {
+                mask_only: false,
+                removes_row,
+            },
         )
     }
 
@@ -227,7 +243,10 @@ impl Store {
             recalled_at,
             origin,
             Some(control),
-            true,
+            RecallWrite {
+                mask_only: true,
+                removes_row: false,
+            },
         )?;
         Ok(())
     }
@@ -243,15 +262,19 @@ impl Store {
         recalled_at: Option<i64>,
         origin: &str,
         control: Option<RecallControl<'_>>,
-        mask_only: bool,
+        write: RecallWrite,
     ) -> Result<RecallMarker> {
+        let RecallWrite {
+            mask_only,
+            removes_row,
+        } = write;
         if control.as_ref().is_some_and(|control| {
             let receipt = control.receipt;
             receipt.is_empty()
                 || receipt.len() > 512
                 || receipt.chars().any(|c| c.is_control() || c.is_whitespace())
         }) {
-            bail!("invalid_recall_control_receipt");
+            bail!(codes::INVALID_RECALL_CONTROL_RECEIPT);
         }
         if thread.is_empty()
             || thread.len() > 512
@@ -270,7 +293,7 @@ impl Store {
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b == b'_')
         {
-            bail!("invalid_recall_identity");
+            bail!(codes::INVALID_RECALL_IDENTITY);
         }
         self.control(account, |db| {
             let tx = db.transaction()?;
@@ -280,7 +303,7 @@ impl Store {
                     [format!("sync-control:{}", control.receipt)],
                     |row| row.get(0),
                 )?;
-                anyhow::ensure!(exists, "recall_control_receipt_unavailable");
+                anyhow::ensure!(exists, codes::RECALL_CONTROL_RECEIPT_UNAVAILABLE);
                 if control.has_notice {
                     tx.execute(
                         "INSERT INTO runtime(key,value) VALUES(?1,?2) ON CONFLICT(key) DO NOTHING",
@@ -333,6 +356,9 @@ impl Store {
                 if let Some(time) = result.recalled_at.and_then(|t|chrono::DateTime::from_timestamp(t,0)) {
                     data["recalledAt"] = json!(time.to_rfc3339());
                 }
+                if removes_row {
+                    data["removed"] = json!(true);
+                }
                 tx.execute(
                     "INSERT INTO events VALUES(?1,'message.recalled',?2,?3)",
                     params![seq, serde_json::to_string(&data)?, now],
@@ -360,7 +386,7 @@ impl Store {
                     !receipt.is_empty()
                         && receipt.len() <= 512
                         && !receipt.chars().any(|c| c.is_control() || c.is_whitespace()),
-                    "invalid_recall_control_receipt"
+                    codes::INVALID_RECALL_CONTROL_RECEIPT
                 );
                 Ok(receipt)
             })
@@ -381,10 +407,10 @@ impl Store {
             let mut total = 0usize;
             while let Some(row) = rows.next()? {
                 let length = row.get::<_, usize>(1)?;
-                anyhow::ensure!(length <= 4 * 1024 * 1024 && length <= 8 * 1024 * 1024 - total, "recall_send_evidence_limit");
+                anyhow::ensure!(length <= 4 * 1024 * 1024 && length <= 8 * 1024 * 1024 - total, codes::RECALL_SEND_EVIDENCE_LIMIT);
                 let id: String = row.get(0)?;
                 let projected_length: Option<usize> = db.query_row("SELECT length(value) FROM runtime WHERE key=?1", [format!("send-projected:{id}")], |row| row.get(0)).optional()?;
-                anyhow::ensure!(projected_length.is_none_or(|length| length <= 8192), "recall_send_evidence_limit");
+                anyhow::ensure!(projected_length.is_none_or(|length| length <= 8192), codes::RECALL_SEND_EVIDENCE_LIMIT);
                 let payload: Vec<u8> = row.get(2)?;
                 total += payload.len();
                 result.push((crate::operations::read_send(db, account, &id)?, payload));
@@ -409,7 +435,7 @@ impl Store {
             let mut total = 0usize;
             while let Some(row) = rows.next()? {
                 let length = row.get::<_, usize>(1)?;
-                anyhow::ensure!(length <= 4 * 1024 * 1024 && length <= 8 * 1024 * 1024 - total && row.get::<_, usize>(2)? <= 1024 * 1024, "recall_send_evidence_limit");
+                anyhow::ensure!(length <= 4 * 1024 * 1024 && length <= 8 * 1024 * 1024 - total && row.get::<_, usize>(2)? <= 1024 * 1024, codes::RECALL_SEND_EVIDENCE_LIMIT);
                 let id: String = row.get(0)?;
                 let job = crate::media::read_job(db, &id)?;
                 total += job.payload.len();
@@ -462,11 +488,11 @@ impl Store {
         state: &str,
     ) -> Result<()> {
         if !matches!(state, "applied" | "target_absent") {
-            bail!("invalid_recall_projection_state");
+            bail!(codes::INVALID_RECALL_PROJECTION_STATE);
         }
         self.control(account, |db| {
             let tx=db.transaction()?;
-            anyhow::ensure!(tx.execute("UPDATE message_recalls SET projection_state=?3 WHERE thread_id=?1 AND server_id=?2",params![thread,server,state])?==1,"recall_marker_missing");
+            anyhow::ensure!(tx.execute("UPDATE message_recalls SET projection_state=?3 WHERE thread_id=?1 AND server_id=?2",params![thread,server,state])?==1,codes::RECALL_MARKER_MISSING);
             crate::outgoing_recall::finish_projection_in_transaction(&tx,account,thread,server)?;
             tx.commit()?;
             Ok(())
@@ -506,7 +532,8 @@ mod tests {
                 Some(RecallControl {
                     receipt: "first",
                     has_notice: true
-                })
+                }),
+                false,
             )
             .is_err());
         assert!(store.recall_marker("one", "peer", "12").unwrap().is_none());
@@ -536,6 +563,7 @@ mod tests {
                     receipt: "first",
                     has_notice: true,
                 }),
+                false,
             )
             .unwrap();
         store
@@ -551,6 +579,7 @@ mod tests {
                     receipt: "later",
                     has_notice: true,
                 }),
+                false,
             )
             .unwrap();
         assert_eq!(
@@ -635,7 +664,8 @@ mod tests {
                     Some(RecallControl {
                         receipt,
                         has_notice: true
-                    })
+                    }),
+                    false,
                 )
                 .is_err());
             assert!(store.recall_marker("one", "peer", "12").unwrap().is_none());

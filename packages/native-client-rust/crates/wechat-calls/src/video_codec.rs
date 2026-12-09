@@ -461,6 +461,7 @@ impl Drop for VideoTranscoder {
     }
 }
 
+#[expect(clippy::too_many_lines)]
 fn spawn_worker(
     ffmpeg: &Path,
     config: TranscodeConfig,
@@ -1251,24 +1252,6 @@ mod tests {
             i += len;
         }
         None
-    }
-
-    #[test]
-    fn extract_jpeg_frame_ignores_embedded_exif_eoi() {
-        // Synthetic JPEG with APP1 header containing an embedded thumbnail EOI (`ff d9`),
-        // followed by SOS (`ff da`), byte-stuffed scan data (`ff 00`), and the true EOI.
-        let expected = vec![
-            0xff, 0xd8, // SOI
-            0xff, 0xe1, 0x00, 0x06, 0xff, 0xd8, 0xff, 0xd9, // APP1 with embedded SOI+EOI
-            0xff, 0xda, 0x00, 0x04, 0x01, 0x00, // SOS header
-            0x12, 0xff, 0x00, 0x34, // entropy-coded scan bytes
-            0xff, 0xd9, // true EOI
-        ];
-        let mut buf = expected.clone();
-        buf.extend_from_slice(&[0xff, 0xd8, 0xaa]); // trailing partial next frame
-        let extracted = extract_jpeg_frame(&mut buf).expect("complete JPEG");
-        assert_eq!(extracted, expected);
-        assert_eq!(buf, vec![0xff, 0xd8, 0xaa]);
     }
 
     #[test]

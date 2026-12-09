@@ -7,9 +7,11 @@ use std::{
     sync::Arc,
     time::{Duration, Instant},
 };
+use wechat_core::moments_upstream::{MomentsReply, MomentsRequest};
 use wechat_core::upstream::{LoginChallenge, PushConnection, Upstream, UpstreamKind};
 use wechat_protocol::{
-    push::Notification,
+    moments,
+    push::{Notification, SYNC_NOTIFY_COMMAND},
     wire::{Heartbeat, SyncBatch, TextSendResult},
     AccountState, DeviceProfile, LoginStatus, NativeOptions,
 };
@@ -110,20 +112,6 @@ impl SimulatorUpstream {
     }
 }
 impl Upstream for SimulatorUpstream {
-    fn contact_patch(
-        &self,
-        record: &wechat_protocol::ContactRecord,
-    ) -> Result<wechat_profile::ContactProjection> {
-        // Synthetic fixtures describe active contacts. The production mapper
-        // deliberately preserves unknown local deletion state.
-        let mut patch = wechat_core::upstream::native_contact_patch(record)?;
-        patch.fields.insert(
-            "delete_flag".into(),
-            wechat_profile::SqlValue::Integer("0".into()),
-        );
-        Ok(patch)
-    }
-
     fn group_mutation_raw(
         &self,
         state: &mut AccountState,
@@ -142,6 +130,12 @@ impl Upstream for SimulatorUpstream {
         self.rpc(&Request::ContactMutation {
             session: self.session(state)?,
             request: request.clone(),
+        })
+    }
+    fn group_qr_code_raw(&self, state: &mut AccountState, room: &str) -> Result<Vec<u8>> {
+        self.rpc(&Request::GroupQrCode {
+            session: self.session(state)?,
+            room: room.into(),
         })
     }
     fn group_detail_raw(&self, state: &mut AccountState, room: &str) -> Result<Vec<u8>> {
@@ -231,6 +225,50 @@ impl Upstream for SimulatorUpstream {
     }
     fn kind(&self) -> UpstreamKind {
         UpstreamKind::Simulator
+    }
+    fn answers_moments(&self) -> bool {
+        true
+    }
+    /// The sync, one post, likes, comments, unlikes and comment deletions;
+    /// the feed and album pages are not simulated. Each reply is decoded as
+    /// the native client decodes it.
+    fn moments(&self, state: &mut AccountState, request: &MomentsRequest) -> Result<MomentsReply> {
+        let session = self.session(state)?;
+        let rpc = match request {
+            MomentsRequest::Sync(key) => MomentsRpc::Sync { key: key.clone() },
+            MomentsRequest::ObjectDetail(id) => MomentsRpc::Post { id: *id },
+            MomentsRequest::Comment(comment) => MomentsRpc::Comment {
+                id: comment.id,
+                client_id: comment.client_id.clone(),
+                text: (comment.kind == moments::CommentKind::Comment)
+                    .then(|| comment.content.clone()),
+            },
+            MomentsRequest::ObjectOp(id, op) => MomentsRpc::ObjectOp {
+                id: *id,
+                comment: match op {
+                    moments::ObjectOp::Unlike => None,
+                    moments::ObjectOp::DeleteComment { comment_id } => Some(*comment_id),
+                },
+            },
+            _ => bail!("unsupported_simulator_operation"),
+        };
+        let raw: Vec<u8> = self.rpc(&Request::Moments {
+            session,
+            request: rpc,
+        })?;
+        Ok(match request {
+            MomentsRequest::Sync(_) => MomentsReply::Sync(moments::decode_sync(&raw)?),
+            MomentsRequest::ObjectDetail(id) => {
+                MomentsReply::ObjectDetail(moments::decode_object_detail(&raw, *id)?.map(Box::new))
+            }
+            MomentsRequest::Comment(comment) => {
+                MomentsReply::Comment(moments::decode_comment(&raw, comment.id)?.map(Box::new))
+            }
+            _ => {
+                moments::decode_object_op(&raw)?;
+                MomentsReply::ObjectOp
+            }
+        })
     }
     fn download_sticker(
         &self,
@@ -329,10 +367,14 @@ impl Upstream for SimulatorUpstream {
         })
     }
     fn sync(&self, state: &mut AccountState, cursor: &[u8]) -> Result<SyncBatch> {
-        self.rpc(&Request::Sync {
+        let mut batch: SyncBatch = self.rpc(&Request::Sync {
             session: self.session(state)?,
             cursor: cursor.into(),
-        })
+        })?;
+        // The native client merges the reply's key into the key it sent, which
+        // keeps the Moments stream's key.
+        batch.cursor = wechat_protocol::wire::apply_cursor(cursor, &batch.cursor, batch.code)?;
+        Ok(batch)
     }
     fn send_text(
         &self,
@@ -417,6 +459,111 @@ impl Upstream for SimulatorUpstream {
             client_id_matches: Some(true),
         })
     }
+    fn send_contact_card(
+        &self,
+        state: &mut AccountState,
+        destination: &str,
+        content: &str,
+        msg_type: u32,
+        created_at: u32,
+        client_message_id: u32,
+    ) -> Result<TextSendResult> {
+        let reply: SendReply = self.rpc(&Request::SendContactCard {
+            session: self.session(state)?,
+            destination: destination.into(),
+            content: content.into(),
+            msg_type,
+            created_at,
+            client_id: client_message_id,
+        })?;
+        Ok(TextSendResult {
+            accepted: reply.accepted,
+            outer_code: 0,
+            item_code: Some(if reply.accepted { 0 } else { -1 }),
+            server_message_id: reply.server_id,
+            returned_destination_matches: true,
+            returned_client_id_matches: true,
+        })
+    }
+    fn send_pat(
+        &self,
+        state: &mut AccountState,
+        chat: &str,
+        patted: &str,
+        client_id: &str,
+    ) -> Result<wechat_protocol::pat::SendPatResponse> {
+        let reply: PatReply = self.rpc(&Request::SendPat {
+            session: self.session(state)?,
+            chat: chat.into(),
+            patted: patted.into(),
+            client_id: client_id.into(),
+        })?;
+        Ok(wechat_protocol::pat::SendPatResponse {
+            service_code: if reply.accepted { 0 } else { -1 },
+            accepted: reply.accepted,
+            sysmsg: reply.sysmsg,
+            server_message_id: reply.server_id,
+        })
+    }
+    fn send_location(
+        &self,
+        state: &mut AccountState,
+        destination: &str,
+        content: &str,
+        created_at: u32,
+        client_message_id: u32,
+    ) -> Result<TextSendResult> {
+        let reply: SendReply = self.rpc(&Request::SendLocation {
+            session: self.session(state)?,
+            destination: destination.into(),
+            content: content.into(),
+            created_at,
+            client_id: client_message_id,
+        })?;
+        Ok(TextSendResult {
+            accepted: reply.accepted,
+            outer_code: 0,
+            item_code: Some(if reply.accepted { 0 } else { -1 }),
+            server_message_id: reply.server_id,
+            returned_destination_matches: true,
+            returned_client_id_matches: true,
+        })
+    }
+    fn send_app_msg(
+        &self,
+        state: &mut AccountState,
+        params: &wechat_protocol::forward::AppMsgSendParams,
+    ) -> Result<wechat_protocol::media_send::MediaSendResult> {
+        let reply: SendReply = self.rpc(&Request::SendAppMsg {
+            session: self.session(state)?,
+            destination: params.destination.clone(),
+            client_id: params.client_id.clone(),
+            created_at: params.created_at,
+            subtype: params.subtype,
+            content: params.content_xml.clone(),
+        })?;
+        Ok(wechat_protocol::media_send::MediaSendResult {
+            status: if reply.accepted {
+                wechat_protocol::media_send::SendStatus::ServerAccepted
+            } else {
+                wechat_protocol::media_send::SendStatus::Rejected
+            },
+            service_code: if reply.accepted { 0 } else { -1 },
+            server_message_id: reply.server_id,
+            client_id_matches: Some(true),
+        })
+    }
+    fn send_app_msg_with_source(
+        &self,
+        state: &mut AccountState,
+        params: &wechat_protocol::forward::AppMsgSendParams,
+        _msg_source: Option<&str>,
+    ) -> Result<(wechat_protocol::media_send::MediaSendResult, Option<u32>)> {
+        // The simulator stores the message at the client's time, so that is its server time.
+        let result = self.send_app_msg(state, params)?;
+        let accepted = result.status == wechat_protocol::media_send::SendStatus::ServerAccepted;
+        Ok((result, accepted.then_some(params.created_at)))
+    }
     fn push_connection(&self, state: &AccountState) -> Result<Box<dyn PushConnection>> {
         Ok(Box::new(SimulatorPush {
             upstream: self.clone(),
@@ -486,10 +633,16 @@ impl PushConnection for SimulatorPush {
             after: self.sequence,
         })?;
         self.sequence = reply.sequence;
-        if reply.notified {
+        let selector = u32::from(reply.notified)
+            | if reply.moments {
+                moments::SYNC_SELECTOR
+            } else {
+                0
+            };
+        if selector != 0 {
             return Ok(Some(Notification {
-                command: 24,
-                selector: 1,
+                command: SYNC_NOTIFY_COMMAND,
+                selector,
             }));
         }
         std::thread::sleep(timeout.min(Duration::from_millis(100)));

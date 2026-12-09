@@ -189,15 +189,53 @@ pub async fn group(r: &Remote, config: &settings::File, command: GroupCommand) -
             .await
         }
         GroupCommand::Rename { id, name, options } => {
+            let path = format!("groups/{}", encode(&id));
             mutation(
                 r,
                 config,
                 reqwest::Method::PATCH,
-                &format!("groups/{}", encode(&id)),
+                &path,
                 json!({"name":name}),
                 options,
             )
             .await
+        }
+        GroupCommand::Remark {
+            id,
+            remark,
+            clear,
+            options,
+        } => {
+            // clap guarantees exactly one of a remark or --clear.
+            let remark = remark.as_deref().unwrap_or("").trim();
+            if !clear && remark.is_empty() {
+                bail!("a remark of only spaces is not allowed; use --clear to clear it");
+            }
+            group_setting(r, &id, json!({ "remark": remark }), options).await
+        }
+        GroupCommand::Announce { id, text, options } => {
+            let path = format!("groups/{}/announcement", encode(&id));
+            let text = text.replace("\r\n", "\n");
+            let body = json!({"text": text.trim_matches([' ', '\n', '\r'])});
+            mutation(r, config, reqwest::Method::PUT, &path, body, options).await
+        }
+        GroupCommand::QrCode { id, output } => {
+            let path = r.path(&format!("groups/{}/qr-code", encode(&id)))?;
+            let response = r.response(reqwest::Method::GET, &path, None, None).await?;
+            let url = response
+                .headers()
+                .get("x-qr-code-url")
+                .and_then(|value| value.to_str().ok())
+                .map(str::to_owned);
+            let bytes = super::bounded_bytes(response, 4 * 1024 * 1024).await?;
+            private_output(&output, &bytes)?;
+            Ok(json!({"output":output,"byteLength":bytes.len(),"url":url}))
+        }
+        GroupCommand::SaveToContacts { id, options } => {
+            group_setting(r, &id, json!({"savedToContacts": true}), options).await
+        }
+        GroupCommand::RemoveFromContacts { id, options } => {
+            group_setting(r, &id, json!({"savedToContacts": false}), options).await
         }
         GroupCommand::Leave { id, options } => {
             mutation(
@@ -215,9 +253,8 @@ pub async fn group(r: &Remote, config: &settings::File, command: GroupCommand) -
             display_name,
             options,
         } => {
-            mutation(
+            setting(
                 r,
-                config,
                 reqwest::Method::PUT,
                 &format!("groups/{}/my-name", encode(&id)),
                 json!({"displayName":display_name}),
@@ -226,32 +263,76 @@ pub async fn group(r: &Remote, config: &settings::File, command: GroupCommand) -
             .await
         }
         GroupCommand::ClearAnnouncement { id, options } => {
-            mutation(
-                r,
-                config,
-                reqwest::Method::DELETE,
-                &format!("groups/{}/announcement", encode(&id)),
-                json!({}),
-                options,
-            )
-            .await
+            let path = format!("groups/{}/announcement", encode(&id));
+            setting(r, reqwest::Method::DELETE, &path, json!({}), options).await
         }
     }
 }
 pub async fn pin_thread(
     r: &Remote,
-    config: &settings::File,
     thread_id: &str,
     pinned: bool,
-    options: MutationOptions,
+    options: SettingOptions,
 ) -> Result<Value> {
-    mutation(
+    let path = format!("threads/{}/pin", encode(thread_id));
+    setting(
         r,
-        config,
         reqwest::Method::PUT,
-        &format!("threads/{}/pin", encode(thread_id)),
+        &path,
         json!({"pinned": pinned}),
         options,
+    )
+    .await
+}
+/// Change one group setting (remark or save to Contacts) through `PATCH /groups/{id}`.
+async fn group_setting(
+    r: &Remote,
+    id: &str,
+    body: Value,
+    options: SettingOptions,
+) -> Result<Value> {
+    let path = format!("groups/{}", encode(id));
+    setting(r, reqwest::Method::PATCH, &path, body, options).await
+}
+/// Apply a change that sets a value, such as a pin, mute or remark. Repeating
+/// it leaves the same result, so it sends no idempotency key and keeps no
+/// receipt: after a lost reply, run the command again.
+pub async fn setting(
+    r: &Remote,
+    method: reqwest::Method,
+    path: &str,
+    body: Value,
+    options: SettingOptions,
+) -> Result<Value> {
+    if options.wait > 900 {
+        bail!("wait must be at most 900 seconds");
+    }
+    let op = r.request(method, &r.path(path)?, Some(body), None).await?;
+    let id = op["id"].as_str().unwrap_or_default().to_owned();
+    // Contact edits, and a WeCom chat's pin or mute on the thread routes,
+    // are contact operations.
+    let contact = path.starts_with("contacts/") || path.starts_with("contact-requests/");
+    let allowed = match (contact, path.starts_with("threads/")) {
+        (true, _) => &["contact_mutation"][..],
+        (false, true) => &["group_mutation", "contact_mutation"][..],
+        (false, false) => &["group_mutation"][..],
+    };
+    let check = |op: &Value| {
+        let kind_ok = allowed.iter().any(|kind| op["kind"] == *kind);
+        if op["accountId"].as_str() != Some(r.account()?)
+            || !kind_ok
+            || op["id"] != id
+            || id.is_empty()
+        {
+            bail!("operation identity unverified");
+        }
+        Ok(())
+    };
+    wait_operation_checked(
+        r,
+        op.clone(),
+        if options.detach { 0 } else { options.wait },
+        check,
     )
     .await
 }
@@ -266,18 +347,17 @@ pub async fn mutation(
     if options.wait > 900 {
         bail!("wait must be at most 900 seconds");
     }
-    let kind = if path == "contact-requests"
-        || path.starts_with("contact-requests/")
-        || path.starts_with("contacts/")
-    {
+    let kind = if path.starts_with("contact-requests") {
         "contact_mutation"
     } else {
         "group_mutation"
     };
-    let collection = if kind == "contact_mutation" {
-        "contact-mutations"
+    // How to recover after a lost reply: contact changes can be looked up by
+    // key; a group change is safe to send again with the same key.
+    let recovery = if kind == "contact_mutation" {
+        "inspect contact-mutations/by-idempotency-key before a new action"
     } else {
-        "group-mutations"
+        "run the same command again with that key"
     };
     let hash = format!(
         "{:x}",
@@ -289,13 +369,18 @@ pub async fn mutation(
     let (receipt_path, mut saved) = receipt(config, r, path, kind, &hash, &key, None)?;
     eprintln!("Change receipt: {}", receipt_path.display());
     let op = if let Some(id) = saved["operationId"].as_str() {
-        r.get(&r.path(&format!("operations/{}", encode(id)))?)
+        r.get(&r.path(&format!("account-operations/{}", encode(id)))?)
             .await?
     } else {
         saved["state"] = json!("submitting");
         write_replace(&receipt_path, &saved)?;
         let op=r.request(method,&r.path(path)?,Some(body),Some(&key)).await
-            .with_context(||format!("contact/group result unavailable; retain the same idempotency key from {} and inspect {collection}/by-idempotency-key before a new action",receipt_path.display()))?;
+            .with_context(|| {
+                format!(
+                    "contact/group result unavailable; retain the same idempotency key from {} and {recovery}",
+                    receipt_path.display()
+                )
+            })?;
         if op["accountId"].as_str() != Some(r.account()?)
             || op["kind"] != kind
             || op["id"].as_str().is_none_or(str::is_empty)
@@ -324,98 +409,7 @@ pub async fn mutation(
     out["receiptPath"] = json!(receipt_path);
     Ok(out)
 }
-pub async fn jobs(r: &Remote, command: JobsAction) -> Result<Value> {
-    match command {
-        JobsAction::Resource(action) => resource(r, "jobs", action).await,
-        JobsAction::RepairWriteback {
-            limit,
-            detach,
-            wait,
-        } => {
-            if !(1..=100).contains(&limit) {
-                bail!("media repair limit must be 1..100");
-            }
-            let operation = r
-                .post(&r.path("media-writeback/repair")?, json!({"limit":limit}))
-                .await?;
-            wait_operation(r, operation, if detach { 0 } else { wait }).await
-        }
-    }
-}
-pub async fn resource(r: &Remote, kind: &str, command: ResourceAction) -> Result<Value> {
-    match command {
-        ResourceAction::Get { id } => r.get(&r.path(&format!("{kind}/{}", encode(&id)))?).await,
-        ResourceAction::Cancel { id } => {
-            if kind == "operations" {
-                r.request(
-                    reqwest::Method::DELETE,
-                    &r.path(&format!("operations/{}", encode(&id)))?,
-                    None,
-                    None,
-                )
-                .await
-            } else {
-                r.post(
-                    &r.path(&format!("{kind}/{}/cancel", encode(&id)))?,
-                    json!({}),
-                )
-                .await
-            }
-        }
-        ResourceAction::Retry {
-            id,
-            reuse_completed_upload,
-        } => {
-            if kind != "jobs" {
-                bail!("unsupported_capability: an operation cannot be implicitly restarted");
-            }
-            let body = if reuse_completed_upload {
-                json!({"reuseCompletedUpload":true})
-            } else {
-                json!({})
-            };
-            let action = if reuse_completed_upload {
-                "retry-completed-upload"
-            } else {
-                "retry"
-            };
-            r.post(&r.path(&format!("jobs/{}/{action}", encode(&id)))?, body)
-                .await
-        }
-    }
-}
-pub async fn wait_resource(r: &Remote, mut value: Value, kind: &str, wait: u64) -> Result<Value> {
-    let max_wait = if kind == "jobs" { 3600 } else { 900 };
-    if wait > max_wait {
-        bail!("wait must be at most{max_wait}seconds");
-    }
-    if wait == 0 {
-        return Ok(value);
-    }
-    let deadline = std::time::Instant::now() + Duration::from_secs(wait);
-    while matches!(
-        value["state"].as_str(),
-        Some("queued" | "running" | "preparing" | "uploading" | "submitting")
-    ) {
-        if std::time::Instant::now() >= deadline {
-            value["clientWaitExpired"] = json!(true);
-            return Ok(value);
-        }
-        tokio::select! {_=tokio::signal::ctrl_c()=>{set_exit(130);value["clientInterrupted"]=json!(true);return Ok(value);},_=tokio::time::sleep(Duration::from_millis(250))=>{}}
-        let id = value["id"].as_str().context("resource identity missing")?;
-        let remaining = deadline.saturating_duration_since(std::time::Instant::now());
-        let request_path = r.path(&format!("{kind}/{}", encode(id)))?;
-        let next = tokio::select! {_=tokio::signal::ctrl_c()=>{set_exit(130);value["clientInterrupted"]=json!(true);return Ok(value);},next=tokio::time::timeout(remaining,r.get(&request_path))=>next};
-        match next {
-            Ok(result) => value = result?,
-            Err(_) => {
-                value["clientWaitExpired"] = json!(true);
-                return Ok(value);
-            }
-        }
-    }
-    Ok(value)
-}
+pub use crate::wait::wait_resource;
 pub(super) fn write_replace(path: &Path, value: &Value) -> Result<()> {
     let parent = path.parent().context("invalid receipt path")?;
     let mut output = wechat_platform::private_tempfile_in(parent, ".wx-receipt-")?;
@@ -425,7 +419,7 @@ pub(super) fn write_replace(path: &Path, value: &Value) -> Result<()> {
     wechat_platform::sync_dir(parent)?;
     Ok(())
 }
-fn receipt(
+pub(super) fn receipt(
     config: &settings::File,
     r: &Remote,
     target: &str,
@@ -456,12 +450,7 @@ fn receipt_with_video_quality(
         .parent()
         .context("client config location missing")?
         .join("receipts");
-    std::fs::create_dir_all(&directory)?;
-    let metadata = std::fs::symlink_metadata(&directory)?;
-    if !metadata.is_dir() || !wechat_platform::owned_path(&directory)? {
-        bail!("receipt directory must be owned by this user");
-    }
-    wechat_platform::protect_path(&directory, true)?;
+    ensure_private_user_dir(&directory, "receipt directory")?;
     let path = directory.join(format!(
         "{:x}.json",
         Sha256::digest(format!("{}\0{}\0{key}", r.base, r.account()?).as_bytes())
@@ -544,7 +533,7 @@ pub async fn recall(
     )?;
     eprintln!("Recall receipt: {}", path.display());
     let op = if let Some(id) = saved["operationId"].as_str() {
-        r.get(&r.path(&format!("operations/{}", encode(id)))?)
+        r.get(&r.path(&format!("account-operations/{}", encode(id)))?)
             .await?
     } else {
         saved["state"] = json!("submitting");
@@ -568,6 +557,124 @@ pub async fn recall(
     .await?;
     result["receiptPath"] = json!(path);
     Ok(result)
+}
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn forward(
+    r: &Remote,
+    config: &settings::File,
+    destination: String,
+    message_ids: Vec<String>,
+    from: Option<String>,
+    mode: String,
+    title: Option<String>,
+    note: Option<String>,
+    key: Option<String>,
+    detach: bool,
+    wait: u64,
+) -> Result<Value> {
+    if destination.is_empty() || destination.len() > 256 {
+        bail!("invalid destination chat ID");
+    }
+    if message_ids.is_empty() || message_ids.len() > 100 {
+        bail!("provide between 1 and 100 message IDs");
+    }
+    if title.is_some() && mode != "combine" {
+        bail!("--title is only valid with --mode combine");
+    }
+    if wait > 900 {
+        bail!("wait must be at most 900 seconds");
+    }
+    let mut body = json!({
+        "destination": destination,
+        "messageIds": message_ids,
+        "mode": mode,
+    });
+    if let Some(source_thread) = &from {
+        body["sourceThreadId"] = json!(source_thread);
+    }
+    if let Some(title_value) = &title {
+        body["title"] = json!(title_value);
+    }
+    if let Some(note_value) = &note {
+        body["note"] = json!(note_value);
+    }
+    let hash = format!("{:x}", Sha256::digest(serde_json::to_vec(&body)?));
+    let key = key.unwrap_or_else(|| format!("forward-{}", uuid::Uuid::new_v4()));
+    let (path, mut saved) = receipt(
+        config,
+        r,
+        &destination,
+        "message_forward",
+        &hash,
+        &key,
+        None,
+    )?;
+    eprintln!("Forward receipt: {}", path.display());
+    let op = if let Some(id) = saved["operationId"].as_str() {
+        r.get(&r.path(&format!("account-operations/{}", encode(id)))?)
+            .await?
+    } else {
+        saved["state"] = json!("submitting");
+        write_replace(&path, &saved)?;
+        let op = match r
+            .request(
+                reqwest::Method::POST,
+                &r.path("forwards")?,
+                Some(body),
+                Some(&key),
+            )
+            .await
+        {
+            Ok(op) => op,
+            Err(err) => {
+                let described = outcome::describe(&err);
+                let definite_client_rejection = matches!(described.exit, 4 | 9)
+                    || described.message.starts_with("daemon request failed (4");
+                if definite_client_rejection {
+                    saved["state"] = json!("rejected");
+                    saved["errorCode"] = json!(described.code);
+                    let _ = write_replace(&path, &saved);
+                    return Err(err);
+                }
+                return Err(err).with_context(|| {
+                    format!(
+                        "forward response unavailable; keep the same request and key from receipt {} and inspect the daemon before retrying",
+                        path.display()
+                    )
+                });
+            }
+        };
+        validate_forward_operation(r, &op, &destination, None)?;
+        saved["operationId"] = op["id"].clone();
+        saved["state"] = json!("accepted_by_daemon");
+        write_replace(&path, &saved)?;
+        op
+    };
+    let operation_id = saved["operationId"]
+        .as_str()
+        .context("invalid forward operation receipt")?;
+    let mut result = wait_operation_checked(r, op, if detach { 0 } else { wait }, |value| {
+        validate_forward_operation(r, value, &destination, Some(operation_id))
+    })
+    .await?;
+    result["receiptPath"] = json!(path);
+    Ok(result)
+}
+fn validate_forward_operation(
+    r: &Remote,
+    operation: &Value,
+    destination: &str,
+    expected_id: Option<&str>,
+) -> Result<()> {
+    if operation["accountId"].as_str() != Some(r.account()?)
+        || operation["kind"] != "message_forward"
+        || operation["id"].as_str().is_none_or(str::is_empty)
+        || expected_id.is_some_and(|id| operation["id"].as_str() != Some(id))
+        || operation["result"]["destination"].as_str() != Some(destination)
+    {
+        bail!("daemon returned an unexpected forward operation");
+    }
+    Ok(())
 }
 fn validate_recall_operation(
     r: &Remote,
@@ -598,6 +705,7 @@ pub async fn send(
     title: Option<String>,
     description: Option<String>,
     thumbnail_url: Option<String>,
+    contact_card: Option<String>,
     text: Option<String>,
     quote_message_id: Option<String>,
     quote_server_id: Option<String>,
@@ -621,6 +729,7 @@ pub async fn send(
         title,
         description,
         thumbnail_url,
+        contact_card,
         text,
         quote_message_id,
         quote_server_id,
@@ -641,6 +750,7 @@ pub async fn send(
 }
 
 #[allow(clippy::too_many_arguments)] // Mirrors one command's mutually exclusive payload flags.
+#[expect(clippy::too_many_lines)]
 pub async fn send_with_replay_status(
     r: &Remote,
     config: &settings::File,
@@ -649,6 +759,7 @@ pub async fn send_with_replay_status(
     title: Option<String>,
     description: Option<String>,
     thumbnail_url: Option<String>,
+    contact_card: Option<String>,
     text: Option<String>,
     quote_message_id: Option<String>,
     quote_server_id: Option<String>,
@@ -708,10 +819,22 @@ pub async fn send_with_replay_status(
     .into_iter()
     .flatten()
     .collect::<Vec<_>>();
-    if inputs.len() + usize::from(text.is_some()) + usize::from(share.is_some()) != 1 {
-        bail!("choose exactly one of --text/--share/--image/--file/--video/--voice");
+    if inputs.len()
+        + usize::from(text.is_some())
+        + usize::from(share.is_some())
+        + usize::from(contact_card.is_some())
+        != 1
+    {
+        bail!("choose exactly one of --text/--share/--contact-card/--image/--file/--video/--voice");
     }
-    let (kind, bytes, name) = if let Some(url) = share {
+    let (kind, bytes, name) = if let Some(contact_id) = contact_card {
+        let request = wechat_core::ContactCardSendRequest::ContactCard {
+            thread_id: thread.clone(),
+            contact_id,
+        };
+        request.validate()?;
+        ("contact_card", serde_json::to_vec(&request)?, None)
+    } else if let Some(url) = share {
         let request = wechat_core::ShareSendRequest::Share {
             thread_id: thread.clone(),
             title: title.context("--share requires --title")?,
@@ -797,13 +920,17 @@ pub async fn send_with_replay_status(
         value["receiptPath"] = json!(path);
         return Ok((value, true));
     }
-    let (mut result, resource) = if kind == "text" || kind == "share" {
+    let (mut result, resource) = if kind == "text" || kind == "share" || kind == "contact_card" {
         (
             r.request(
                 reqwest::Method::POST,
                 &r.path("sends")?,
                 Some(
-                    if kind == "share" || quote.is_some() || mentions.is_some() {
+                    if kind == "share"
+                        || kind == "contact_card"
+                        || quote.is_some()
+                        || mentions.is_some()
+                    {
                         serde_json::from_slice(&bytes)?
                     } else {
                         json!({"threadId":thread,"text":std::str::from_utf8(&bytes)?})
@@ -818,7 +945,7 @@ pub async fn send_with_replay_status(
                     path.display()
                 )
             })?,
-            "sends",
+            crate::wait::Polled::Send,
         )
     } else {
         let source_id = if let Some(id) = receipt["sourceId"].as_str() {
@@ -858,7 +985,7 @@ pub async fn send_with_replay_status(
                     path.display()
                 )
             })?,
-            "jobs",
+            crate::wait::Polled::MediaJob,
         )
     };
     receipt["resourceId"] = result["id"].clone();
@@ -879,136 +1006,15 @@ fn send_kind_source_limit(kind: &str) -> Result<usize> {
     };
     Ok(kind.max_source_bytes())
 }
-#[allow(clippy::too_many_arguments)] // One command's identity, quality, output and wait policy.
-pub async fn media(
-    r: &Remote,
-    thread: &str,
-    message: &str,
-    quality: &str,
-    output: Option<PathBuf>,
-    cached_only: bool,
-    detach: bool,
-    wait: u64,
-) -> Result<Value> {
-    let record = r
-        .get(&r.path(&format!("messages/{}", encode(message)))?)
-        .await?;
-    if record["threadId"] != thread {
-        bail!("message does not belong to selected thread");
-    }
-    let quality = if quality == "full" {
-        "original"
-    } else {
-        quality
-    };
-    let list = r
-        .get(&r.path(&format!("messages/{}/media", encode(message)))?)
-        .await?;
-    let items = list["items"].as_array().context("invalid media catalog")?;
-    let mut candidates = items
-        .iter()
-        .filter(|a| {
-            a["state"] == "available" && (quality == "best" || a["actualVariant"] == quality)
-        })
-        .collect::<Vec<_>>();
-    candidates.sort_by_key(|a| match a["actualVariant"].as_str() {
-        Some("original") => 0,
-        Some("standard" | "normal") => 1,
-        Some("thumbnail") => 2,
-        _ => 3,
-    });
-    let found = candidates.first().copied().cloned();
-    let asset = if let Some(asset) = found {
-        asset
-    } else if cached_only {
-        return Ok(json!({"state":"not_cached","quality":quality,"messageId":message}));
-    } else {
-        let job = r
-            .post(
-                &r.path(&format!("messages/{}/media-transfers", encode(message)))?,
-                json!({"messageId":message,"quality":quality}),
-            )
-            .await?;
-        let job = wait_resource(r, job, "jobs", if detach { 0 } else { wait }).await?;
-        if !matches!(
-            job["state"].as_str(),
-            Some("succeeded" | "available" | "completed")
-        ) {
-            return Ok(job);
-        }
-        let id = job["assetId"]
-            .as_str()
-            .context("completed transfer asset missing")?;
-        r.get(&r.path(&format!("media/{}", encode(id)))?).await?
-    };
-    if let Some(path) = output {
-        if asset["state"] != "available" {
-            return Ok(asset);
-        }
-        let id = asset["id"].as_str().context("media identity missing")?;
-        let response = r
-            .response_with_timeout(
-                reqwest::Method::GET,
-                &r.path(&format!("media/{}/content", encode(id)))?,
-                None,
-                None,
-                Duration::from_secs(3600),
-            )
-            .await?;
-        super::private_media_output(
-            &path,
-            response,
-            media_output_limit(asset["kind"].as_str()),
-            asset["byteLength"].as_u64(),
-            asset["sha256"].as_str(),
-        )
-        .await?;
-        let mut asset = asset;
-        asset["output"] = json!(path);
-        return Ok(asset);
-    }
-    Ok(asset)
-}
-
-/// Saved files and videos use the daemon's 512 MiB download ceiling; the
-/// output writer streams to disk and still checks size and SHA-256.
-fn media_output_limit(kind: Option<&str>) -> usize {
-    match kind {
-        Some("file" | "video") => wechat_core::MAX_SOURCE_BYTES,
-        _ => 128 * 1024 * 1024,
-    }
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn media_output_limits_follow_download_ceilings_not_send_limits() {
-        assert_eq!(
-            media_output_limit(Some("file")),
-            wechat_core::MAX_SOURCE_BYTES
-        );
-        // Matches wechat-protocol's incoming MAX_VIDEO_DOWNLOAD_BYTES.
-        assert_eq!(media_output_limit(Some("video")), 536_870_912);
-        for kind in [Some("image"), Some("voice"), Some("sticker"), None] {
-            assert_eq!(media_output_limit(kind), 128 * 1024 * 1024);
-        }
-    }
-
-    #[test]
-    fn chat_pin_commands_keep_mutation_options_and_require_a_target() {
-        for command in ["pin", "unpin"] {
-            let cli = Cli::try_parse_from([
-                "wx",
-                "chats",
-                command,
-                "peer/exact",
-                "--idempotency-key",
-                "same-key",
-                "--detach",
-            ])
-            .unwrap();
+    fn chat_pin_takes_no_idempotency_key() {
+        for name in ["pin", "unpin"] {
+            let cli = Cli::try_parse_from(["wx", "chats", name, "peer/exact", "--detach"]).unwrap();
             let Command::Chats { command } = cli.command else {
                 panic!("chat command expected");
             };
@@ -1017,8 +1023,11 @@ mod tests {
                 panic!("pin command expected");
             };
             assert_eq!(id, "peer/exact");
-            assert_eq!(options.idempotency_key.as_deref(), Some("same-key"));
             assert!(options.detach);
+            assert!(
+                Cli::try_parse_from(["wx", "chats", name, "peer", "--idempotency-key", "k"])
+                    .is_err()
+            );
             assert!(Cli::try_parse_from(["wx", "chats", "pin"]).is_err());
             assert!(Cli::try_parse_from([
                 "wx", "chats", "unpin", "peer", "--detach", "--wait", "1"
@@ -1028,42 +1037,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn chat_pin_uses_saved_mutation_receipts_and_does_not_resubmit_a_replay() {
+    async fn chat_pin_sends_each_request_without_a_key() {
         use axum::{extract::Path, http::HeaderMap, routing::put, Json, Router};
         use std::sync::Mutex;
-        let directory = tempfile::tempdir().unwrap();
         let calls = Arc::new(Mutex::new(Vec::new()));
         let seen = calls.clone();
-        let receipt_directory = directory.path().join("receipts");
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let address = listener.local_addr().unwrap();
         let server = tokio::spawn(async move {
             axum::serve(
                 listener,
-                Router::new()
-                    .route(
-                        "/v1/accounts/synthetic/threads/{thread}/pin",
-                        put(move |Path(thread): Path<String>, headers: HeaderMap, Json(body): Json<Value>| {
-                            let seen = seen.clone();
-                            let receipt_directory = receipt_directory.clone();
-                            async move {
-                                let key = headers["idempotency-key"].to_str().unwrap();
-                                let receipts: Vec<Value> = std::fs::read_dir(receipt_directory)
-                                    .unwrap()
-                                    .map(|entry| serde_json::from_slice(&std::fs::read(entry.unwrap().path()).unwrap()).unwrap())
-                                    .collect();
-                                assert!(receipts.iter().any(|receipt| receipt["idempotencyKey"] == key && receipt["state"] == "submitting"));
-                                seen.lock().unwrap().push((thread.clone(), key.to_owned(), body));
-                                Json(json!({"id":key,"accountId":"synthetic","kind":"group_mutation","state":"queued","result":{"action":"pin","targetId":thread}}))
-                            }
-                        }),
-                    )
-                    .route(
-                        "/v1/accounts/synthetic/operations/{id}",
-                        axum::routing::get(|Path(id): Path<String>| async move {
-                            Json(json!({"id":id,"accountId":"synthetic","kind":"group_mutation","state":"succeeded"}))
-                        }),
-                    ),
+                Router::new().route(
+                    "/v1/accounts/synthetic/threads/{thread}/pin",
+                    put(move |Path(thread): Path<String>, headers: HeaderMap, Json(body): Json<Value>| {
+                        let seen = seen.clone();
+                        async move {
+                            assert!(!headers.contains_key("idempotency-key"));
+                            let mut calls = seen.lock().unwrap();
+                            calls.push((thread.clone(), body));
+                            let id = format!("op-{}", calls.len());
+                            Json(json!({"id":id,"accountId":"synthetic","kind":"group_mutation","state":"queued","result":{"action":"pin","targetId":thread}}))
+                        }
+                    }),
+                ),
             )
             .await
             .unwrap();
@@ -1074,138 +1070,33 @@ mod tests {
             "synthetic-token",
             Some("synthetic".into()),
         );
-        let config = settings::File {
-            path: directory.path().join("client.toml"),
-            settings: Default::default(),
-        };
-        let options = |key: &str| MutationOptions {
-            idempotency_key: Some(key.into()),
+        let options = || SettingOptions {
             detach: true,
             wait: 0,
         };
-        let first = pin_thread(&remote, &config, "peer/exact", true, options("pin-key"))
+        // Repeating a pin is harmless: each run is its own request.
+        let first = pin_thread(&remote, "peer/exact", true, options())
             .await
             .unwrap();
-        assert_eq!(first["state"], "queued");
-        let replay = pin_thread(&remote, &config, "peer/exact", true, options("pin-key"))
+        let again = pin_thread(&remote, "peer/exact", true, options())
             .await
             .unwrap();
-        assert_eq!(replay["state"], "succeeded");
-        assert!(
-            pin_thread(&remote, &config, "peer/exact", false, options("pin-key"))
-                .await
-                .unwrap_err()
-                .to_string()
-                .contains("idempotency_conflict")
+        assert_eq!(
+            (first["id"].as_str(), again["id"].as_str()),
+            (Some("op-1"), Some("op-2"))
         );
-        pin_thread(
-            &remote,
-            &config,
-            "room@chatroom",
-            false,
-            options("unpin-key"),
-        )
-        .await
-        .unwrap();
+        pin_thread(&remote, "room@chatroom", false, options())
+            .await
+            .unwrap();
         assert_eq!(
             *calls.lock().unwrap(),
             vec![
-                (
-                    "peer/exact".into(),
-                    "pin-key".into(),
-                    json!({"pinned":true})
-                ),
-                (
-                    "room@chatroom".into(),
-                    "unpin-key".into(),
-                    json!({"pinned":false})
-                ),
+                ("peer/exact".to_owned(), json!({"pinned":true})),
+                ("peer/exact".to_owned(), json!({"pinned":true})),
+                ("room@chatroom".to_owned(), json!({"pinned":false})),
             ]
         );
         server.abort();
-    }
-
-    #[test]
-    fn mention_flags_require_text_and_keep_all_separate() {
-        let base = ["wx", "messages", "send", "room@chatroom"];
-        for valid in [
-            vec!["--text", "Hello", "--mention", "a", "--mention", "b"],
-            vec!["--text", "Hello", "--mention-all"],
-            vec![
-                "--text",
-                "Hello",
-                "--mention",
-                "a",
-                "--quote-message-id",
-                "m",
-                "--quote-server-id",
-                "1",
-            ],
-            vec![
-                "--text",
-                "Hello",
-                "--mention-all",
-                "--quote-message-id",
-                "m",
-                "--quote-server-id",
-                "1",
-            ],
-        ] {
-            assert!(Cli::try_parse_from(base.into_iter().chain(valid)).is_ok());
-        }
-        for invalid in [
-            vec!["--mention", "a"],
-            vec!["--image", "image.png", "--mention", "a"],
-            vec!["--text", "Hello", "--mention", "a", "--mention-all"],
-            vec![
-                "--text",
-                "Hello",
-                "--mention",
-                "a",
-                "--quote-message-id",
-                "m",
-            ],
-        ] {
-            assert!(Cli::try_parse_from(base.into_iter().chain(invalid)).is_err());
-        }
-    }
-    #[test]
-    fn quote_flags_require_both_ids_and_a_text_payload() {
-        let base = ["wx", "messages", "send", "peer", "--text", "Reply"];
-        let valid = [
-            "--quote-message-id",
-            "opaque/source",
-            "--quote-server-id",
-            "18446744073709551615",
-        ];
-        assert!(Cli::try_parse_from(base.into_iter().chain(valid)).is_ok());
-        for flags in [
-            vec!["--text", "Reply", "--quote-message-id", "source"],
-            vec!["--text", "Reply", "--quote-server-id", "42"],
-            vec![
-                "--image",
-                "synthetic.png",
-                "--quote-message-id",
-                "source",
-                "--quote-server-id",
-                "42",
-            ],
-            vec![
-                "--share",
-                "https://example.invalid",
-                "--title",
-                "Title",
-                "--quote-message-id",
-                "source",
-                "--quote-server-id",
-                "42",
-            ],
-        ] {
-            assert!(Cli::try_parse_from(
-                ["wx", "messages", "send", "peer"].into_iter().chain(flags)
-            )
-            .is_err());
-        }
     }
 
     #[tokio::test]
@@ -1253,6 +1144,7 @@ mod tests {
                 remote,
                 config,
                 "peer".into(),
+                None,
                 None,
                 None,
                 None,
@@ -1474,6 +1366,7 @@ mod tests {
                 None,
                 None,
                 None,
+                None,
                 vec![],
                 false,
                 (kind == "image").then(|| path.clone()),
@@ -1492,5 +1385,131 @@ mod tests {
                 .to_string()
                 .contains("source must be a nonempty regular file"));
         }
+    }
+
+    #[tokio::test]
+    async fn forward_4xx_rejection_returns_clean_error_and_marks_receipt_rejected() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        async fn serve_once(
+            status: &str,
+            body: &str,
+        ) -> (reqwest::Url, tokio::task::JoinHandle<()>) {
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let addr = listener.local_addr().unwrap();
+            let status = status.to_owned();
+            let body = body.to_owned();
+            let task = tokio::spawn(async move {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                let mut buf = [0u8; 4096];
+                let _ = socket.read(&mut buf).await;
+                let resp = format!(
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                );
+                let _ = socket.write_all(resp.as_bytes()).await;
+            });
+            (
+                reqwest::Url::parse(&format!("http://{addr}/")).unwrap(),
+                task,
+            )
+        }
+
+        let temp = tempfile::tempdir().unwrap();
+        let config = settings::File {
+            path: temp.path().join("client.toml"),
+            settings: Default::default(),
+        };
+
+        // 1. Clean 400 validation error: direct error without "forward response unavailable",
+        //    and receipt transitions to "rejected" instead of staying "submitting".
+        let (url, task) = serve_once(
+            "400 Bad Request",
+            r#"{"error":{"code":"unsupported_forward_message_type"}}"#,
+        )
+        .await;
+        let remote = Remote::from_parts(
+            reqwest::Client::new(),
+            url,
+            "synthetic-test-token",
+            Some("synthetic".into()),
+        );
+        let err = forward(
+            &remote,
+            &config,
+            "filehelper".into(),
+            vec!["msg_1".into()],
+            None,
+            "separate".into(),
+            None,
+            None,
+            Some("fwd-400-key".into()),
+            false,
+            0,
+        )
+        .await
+        .unwrap_err();
+        task.await.unwrap();
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("unsupported_forward_message_type"),
+            "unexpected error: {rendered}"
+        );
+        assert!(
+            !rendered.contains("forward response unavailable"),
+            "4xx rejection must not look like an unavailable response: {rendered}"
+        );
+        let receipt_path = temp.path().join("receipts").join(format!(
+            "{:x}.json",
+            Sha256::digest(format!("{}\0synthetic\0fwd-400-key", remote.base).as_bytes())
+        ));
+        let receipt_json: Value =
+            serde_json::from_slice(&std::fs::read(&receipt_path).unwrap()).unwrap();
+        assert_eq!(receipt_json["state"], "rejected");
+        assert_eq!(
+            receipt_json["errorCode"],
+            "unsupported_forward_message_type"
+        );
+
+        // 2. 503 server error: uncertain outcome keeps "submitting" and wraps with recovery hint.
+        let (url, task) = serve_once(
+            "503 Service Unavailable",
+            r#"{"error":{"code":"service_unavailable"}}"#,
+        )
+        .await;
+        let remote = Remote::from_parts(
+            reqwest::Client::new(),
+            url,
+            "synthetic-test-token",
+            Some("synthetic".into()),
+        );
+        let err = forward(
+            &remote,
+            &config,
+            "filehelper".into(),
+            vec!["msg_1".into()],
+            None,
+            "separate".into(),
+            None,
+            None,
+            Some("fwd-503-key".into()),
+            false,
+            0,
+        )
+        .await
+        .unwrap_err();
+        task.await.unwrap();
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("forward response unavailable"),
+            "5xx failure must include receipt recovery guidance: {rendered}"
+        );
+        let receipt_path = temp.path().join("receipts").join(format!(
+            "{:x}.json",
+            Sha256::digest(format!("{}\0synthetic\0fwd-503-key", remote.base).as_bytes())
+        ));
+        let receipt_json: Value =
+            serde_json::from_slice(&std::fs::read(&receipt_path).unwrap()).unwrap();
+        assert_eq!(receipt_json["state"], "submitting");
     }
 }

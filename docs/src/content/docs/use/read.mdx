@@ -1,0 +1,360 @@
+---
+title: Read and follow chats
+description: List and search chats and messages, read shared articles, pin chats, follow new messages as they arrive, mark chats read, read and organize your Favorites, and read Moments and their notices.
+---
+
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
+
+Read your chats from the CLI or the HTTP API. Add `--json` to a `wx` command when a script will parse the output. With several accounts, add `--account ID` or an alias.
+
+## List and read chats
+
+<Tabs syncKey="client">
+<TabItem label="CLI">
+
+1. List recent chats. Each row shows unread counts:
+
+   ```bash
+   wx chats list --limit 20
+   ```
+
+   ```text
+   Name       Chat ID          Kind   Unread  Last message
+   Book club  books@chatroom   group  2       See you Friday
+   ```
+
+   If another page is available, the output shows a cursor. Pass it with `--cursor CURSOR`.
+
+2. Read one chat, including its muted and pinned settings:
+
+   ```bash
+   wx chats get CHAT_ID
+   ```
+
+3. Read messages in a chat. The newest come first. Page with `--cursor`:
+
+   ```bash
+   wx messages list CHAT_ID --limit 50
+   ```
+
+   The table shows the sender, a preview, the time and a short message ID. A note appears below it if history is partial. Add `--json` for full text and IDs.
+
+</TabItem>
+<TabItem label="HTTP API">
+
+1. List chats. Each item includes `muted`, `pinned` and a `lastMessage` preview:
+
+   ```bash
+   curl -H "Authorization: Bearer $TOKEN" "$WX/accounts/$ACCOUNT/threads?limit=20"
+   ```
+
+2. Read messages in one chat:
+
+   ```bash
+   curl -H "Authorization: Bearer $TOKEN" "$WX/accounts/$ACCOUNT/threads/filehelper/messages?limit=50"
+   ```
+
+Lists return `{ "items": [...], "nextCursor": "..." }`. Pass `cursor=` with the same query to get the next page.
+
+</TabItem>
+</Tabs>
+
+`filehelper` is your File Transfer chat, which is handy for testing. For contacts, see [Find and manage contacts](/use/contacts/); for groups and their members, see [Manage groups](/use/groups/).
+
+## Search
+
+<Tabs syncKey="client">
+<TabItem label="CLI">
+
+Find a chat by its name or ID:
+
+```bash
+wx chats find "Book club"
+```
+
+The CLI has no command for searching message text. Use the HTTP API for that.
+
+</TabItem>
+<TabItem label="HTTP API">
+
+Search the saved messages of every chat in the account:
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" "$WX/accounts/$ACCOUNT/messages?query=invoice"
+```
+
+</TabItem>
+</Tabs>
+
+Search ignores letter case, and every word must match, so `invoice march` finds messages containing both words.
+
+## Read a shared article
+
+When a message carries a link to an Official Account article (`mp.weixin.qq.com`), you can read the article itself as Markdown. Use the message ID from `wx messages list --json`.
+
+<Tabs syncKey="client">
+<TabItem label="CLI">
+
+```bash
+wx messages article MESSAGE_ID
+```
+
+```text
+# Weekend opening hours
+
+Book Club News · 2026-01-01T00:00:00+00:00
+
+We are open on **Saturday** from 10:00.
+
+![](https://mmbiz.qpic.cn/…)
+```
+
+Add `--json` for the title, author, account name, publish time and Markdown as separate fields.
+
+</TabItem>
+<TabItem label="HTTP API">
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" "$WX/accounts/$ACCOUNT/messages/MESSAGE_ID/article"
+```
+
+The response has `url` (the link as the message carries it), `title`, `markdown`, and `author`, `accountName` and `publishedAt` when the page gives them. The token needs `read` scope.
+
+</TabItem>
+</Tabs>
+
+The daemon opens the page the way WeChat does, signed in as your account, and reads it without running any scripts. Text, headings, lists, quotes, code, simple tables and links are kept; pictures appear as image links; videos, audio and Mini Program cards are left out. Nothing is saved, so each request fetches the page again.
+
+<Aside title="Good to know">
+- **Only article links are read.** A message with no link, or a link to another site, answers `article_link_required` (HTTP 409).
+- **A page with no article answers `article_unavailable` (HTTP 502):** a deleted article, a page that asks for verification, or a site that can't be reached. `article_upstream_rejected` means WeChat refused to open the page for this account.
+- **Each read asks WeChat once per page**, the same request the app makes when you tap the link.
+</Aside>
+
+## Pin chats
+
+<Tabs syncKey="client">
+<TabItem label="CLI">
+
+```bash
+wx chats pin CHAT_ID
+wx chats unpin CHAT_ID
+```
+
+A pin sets a value, so it takes no idempotency key. If the response is lost, run the command again.
+
+</TabItem>
+<TabItem label="HTTP API">
+
+```bash
+curl -X PUT -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+  -H "Idempotency-Key: pin-001" -d '{"pinned": true}' \
+  "$WX/accounts/$ACCOUNT/threads/CHAT_ID/pin"
+```
+
+The token needs `admin` scope. The response is an operation. Pinned chats appear first in a new chat list.
+
+</TabItem>
+</Tabs>
+
+Pinning works on direct chats, including WeCom (`@openim`) chats, and groups already in your chat list. A WeCom chat's pin or mute finishes when WeChat syncs the contact back. To mute a direct chat, use `wx chats mute` or `wx chats unmute` with the same key option; for groups, see [Manage groups](/use/groups/).
+
+## Follow new messages
+
+<Tabs syncKey="client">
+<TabItem label="CLI">
+
+Print events as they arrive:
+
+```bash
+wx events watch --cursor-file ~/.cache/wx-events.cursor
+```
+
+Add `--json` for one JSON event per line. The first run starts from the newest event, and the cursor file lets the next run resume. To use a cursor you saved yourself, pass `--after CURSOR`. To list recent events without watching, run `wx events list`.
+
+</TabItem>
+<TabItem label="HTTP API">
+
+1. Open the event stream:
+
+   ```bash
+   curl -N -H "Authorization: Bearer $TOKEN" "$WX/accounts/$ACCOUNT/events/stream?newest=true"
+   ```
+
+2. A new message arrives as a `message.committed` event. Fetch it with `GET /messages/{messageId}`.
+
+3. After you've handled events, save your progress with `POST /consumers/{name}/ack` and a body of `{"cursor": "..."}`. To resume after a disconnect, reconnect with `?after=CURSOR`. Always start the first request with `newest=true`: without a cursor the stream starts at the beginning of the log and fails with `event_cursor_expired` once there are more than 10,000 events.
+
+</TabItem>
+</Tabs>
+
+<Aside title="Good to know">
+- **Acknowledging events doesn't mark messages read.** Use the read step below for that.
+- **The daemon keeps the newest 10,000 events per account.** An older cursor fails with `event_cursor_expired` (HTTP 410) instead of skipping events. To start from the newest event, leave out `--after` or delete the cursor file (CLI). HTTP clients should send `newest=true` instead; leaving out the cursor starts at the oldest event.
+- **Pinning a folded group unfolds it.** Built-in chats such as File Transfer can't be pinned.
+- **A chat's `muted` value can be `null`** when the saved profile doesn't say. Stay silent for that chat.
+- **Exit codes** are listed in the [CLI reference](/reference/cli/#exit-codes).
+</Aside>
+
+## Mark a chat read
+
+<Tabs syncKey="client">
+<TabItem label="CLI">
+
+1. Read the chat to get its current read-state version:
+
+   ```bash
+   wx chats get CHAT_ID
+   ```
+
+2. Mark the whole chat read, passing that version:
+
+   ```bash
+   wx chats read CHAT_ID --expected-version VERSION
+   ```
+
+</TabItem>
+<TabItem label="HTTP API">
+
+1. Read the chat. Its `readStateVersion` is the version to send.
+
+2. Mark it read:
+
+   ```bash
+   curl -X POST -H "Authorization: Bearer $TOKEN" -H "Content-Type: application/json" \
+     -d '{"expectedVersion": "VERSION"}' \
+     "$WX/accounts/$ACCOUNT/threads/CHAT_ID/read-state"
+   ```
+
+</TabItem>
+</Tabs>
+
+This marks the whole chat read on your other devices too. If the chat changed since you read it, the request is refused. Read the chat again and retry.
+
+## Read your Favorites
+
+<Tabs syncKey="client">
+<TabItem label="CLI">
+
+```bash
+wx favorites list
+wx favorites list --type link --tag Work
+wx favorites get FAVORITE_ID
+wx favorites tags list
+```
+
+</TabItem>
+<TabItem label="HTTP API">
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" "$WX/accounts/$ACCOUNT/favorites?type=link"
+curl -H "Authorization: Bearer $TOKEN" "$WX/accounts/$ACCOUNT/favorites/FAVORITE_ID"
+curl -H "Authorization: Bearer $TOKEN" "$WX/accounts/$ACCOUNT/favorite-tags"
+```
+
+</TabItem>
+</Tabs>
+
+Favorites are read from WeChat after the account connects, whenever WeChat reports a change, and in the background each time you list the first page, so a list can be a moment behind your phone. A favorite shows `status: "pending"` until its details arrive. Attachments are described (name, format, size) but can't be downloaded yet.
+
+### Add, remove and tag favorites
+
+<Tabs syncKey="client">
+<TabItem label="CLI">
+
+```bash
+wx favorites add MESSAGE_ID
+wx favorites add --text "Buy oat milk"
+wx favorites remove FAVORITE_ID
+wx favorites set FAVORITE_ID --add-tag Recipes --remove-tag Work
+wx favorites tags rename TAG_ID Office
+wx favorites tags remove TAG_ID
+```
+
+</TabItem>
+<TabItem label="HTTP API">
+
+```bash
+curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"messageId":"MESSAGE_ID"}' "$WX/accounts/$ACCOUNT/favorites"
+curl -X POST -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"text":"Buy oat milk"}' "$WX/accounts/$ACCOUNT/favorites"
+curl -X DELETE -H "Authorization: Bearer $TOKEN" "$WX/accounts/$ACCOUNT/favorites/FAVORITE_ID"
+curl -X PATCH -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
+  -d '{"addTags":["Recipes"],"removeTags":["Work"]}' \
+  "$WX/accounts/$ACCOUNT/favorites/FAVORITE_ID"
+```
+
+</TabItem>
+</Tabs>
+
+Adding takes a message ID from the message list and works for texts, links, locations, pictures and videos. A picture or video is uploaded to Favorites first, downloading it from the chat if it isn't saved yet. The result includes the new favorite. Adding a message that is already a favorite moves that favorite to the top instead of saving it twice.
+
+You can also save a piece of text that isn't in any chat: give `text` instead of `messageId` (`--text` in the CLI). It is saved as a text favorite from your own account, the way WeChat saves text that doesn't come from a chat. Adding the exact same text again moves its favorite to the top.
+
+The token needs `admin` scope. Each result says whether WeChat `applied` the change, `refused` it (with WeChat's code), or left it `unconfirmed` because the reply didn't mention that favorite or tag; the daemon reads Favorites again right after a change, and that sync shows whether it happened. Tagging a favorite with a name no tag has creates the tag (at most 28 characters), and removing a tag from its last favorite deletes it. A favorite's tag list updates a moment later, when the daemon reads the change back from WeChat.
+
+<Aside title="Good to know">
+- A change is sent once and never retried on its own. If the reply is lost, the result is `favorite_change_uncertain`, and the next sync shows what WeChat holds. Sending the same change again is safe: a removed favorite is then not found, adding or removing an existing tag again changes nothing, and before creating a tag the daemon checks WeChat's tag list, so a tag an earlier lost request created is reused rather than created twice.
+- If the reply to an add is lost, the daemon reads Favorites once before answering: the add is `applied` if the favorite has arrived, and `unconfirmed` otherwise. Adding the same message again doesn't save it twice: if the favorite has arrived by then, its time moves; otherwise the daemon sends the same request again.
+- Only favorites and tags already read from WeChat can be changed. Files, voice messages and other kinds of message can't be added yet, and favorites can't be edited.
+</Aside>
+
+## Read Moments
+
+List the Moments feed, or one person's album, newest first. Each post shows its text, photos or video, shared link, likes and comments.
+
+<Tabs syncKey="client">
+<TabItem label="CLI">
+
+1. List the feed, or an album with `--author`:
+
+   ```bash
+   wx moments list --limit 10
+   wx moments list --author WXID
+   ```
+
+2. Pass the page's `next` value as `--before` to read older posts. Save a photo or video with its post ID and position:
+
+   ```bash
+   wx moments media POST_ID 0 -o photo.jpg
+   ```
+
+</TabItem>
+<TabItem label="HTTP API">
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" "$WX/accounts/$ACCOUNT/moments?limit=10"
+curl -H "Authorization: Bearer $TOKEN" -o photo.jpg \
+  "$WX/accounts/$ACCOUNT/moments/POST_ID/media/0/content"
+```
+
+Add `author=WXID` for an album and `before=NEXT` for older posts.
+
+</TabItem>
+</Tabs>
+
+The first page comes from WeChat; older pages come from the profile until it runs out of stored posts. To read an older page from WeChat again, for example to see new likes and comments, add `--refresh` (`refresh=true` in the HTTP API). Posts, photos and videos are saved in the profile in the official client's format. To like or comment, see [React to Moments](/use/send/#react-to-moments). Posting is not available yet.
+
+### Moments notices
+
+When someone likes or comments on your posts, replies to your comments or mentions you, WeChat tells the daemon, which stores the notice in the profile as the official client does. List them newest first:
+
+<Tabs syncKey="client">
+<TabItem label="CLI">
+
+```bash
+wx moments notices --unread
+```
+
+</TabItem>
+<TabItem label="HTTP API">
+
+```bash
+curl -H "Authorization: Bearer $TOKEN" "$WX/accounts/$ACCOUNT/moment-notices?unread=true"
+```
+
+</TabItem>
+</Tabs>
+
+Each notice says whether it is a `like`, `comment`, `reply` or `mention`, who sent it, the post's ID and whether it is unread. Pass `next` as `--before` (`before=` in the HTTP API) for older notices. Notices of a post you muted arrive already read, and a deleted comment's notice disappears.

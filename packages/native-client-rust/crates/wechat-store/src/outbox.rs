@@ -1,6 +1,7 @@
 //! Submission and cancellation compete in one transaction before network I/O.
 use super::*;
 use rusqlite::OptionalExtension;
+use wechat_error::codes;
 pub(super) fn event(tx: &rusqlite::Transaction<'_>, intent: &SendIntent) -> Result<()> {
     tx.execute(
         "INSERT INTO events(kind,data_json,created_at)VALUES('send.updated',?1,?2)",
@@ -43,7 +44,7 @@ impl Store {
                 )
                 .optional()?;
             if logged_out || epoch.as_deref() != expected_logout_epoch {
-                bail!("auth_required");
+                bail!(codes::AUTH_REQUIRED);
             }
             // A retired receipt means this boundary was already notified.
             crate::retention::ensure_key_live(&tx, crate::retention::READ_NOTIFICATION, key)?;
@@ -74,7 +75,7 @@ impl Store {
             let completed: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM runtime WHERE key=?1)",[&receipt],|r|r.get(0))?;
             if completed && old == next {return Ok(());}
             let pending: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM runtime WHERE key=?1)",[&pending_key],|r|r.get(0))?;
-            if !pending || old.parse::<u64>()?.checked_add(1).map(|v|v.to_string()).as_deref()!=Some(next) {bail!("read_state_conflict");}
+            if !pending || old.parse::<u64>()?.checked_add(1).map(|v|v.to_string()).as_deref()!=Some(next) {bail!(codes::READ_STATE_CONFLICT);}
             tx.execute("INSERT INTO runtime VALUES(?1,?2)ON CONFLICT(key)DO UPDATE SET value=excluded.value",params![version_key,next.as_bytes()])?;
             tx.execute("INSERT INTO events(kind,data_json,created_at)VALUES('thread.read-state',?1,?2)",params![serde_json::to_string(data)?,chrono::Utc::now().to_rfc3339()])?;
             let seq=tx.last_insert_rowid();
@@ -96,6 +97,26 @@ impl Store {
         self.control(account,|db|{
             let mut statement=db.prepare("SELECT id FROM outbox WHERE state='accepted' AND server_id IS NOT NULL AND length(payload)>0 AND NOT EXISTS(SELECT 1 FROM runtime WHERE key='send-projected:'||outbox.id) ORDER BY created_at,id LIMIT 100")?;
             let rows=statement.query_map([],|r|r.get(0))?.collect::<rusqlite::Result<_>>()?;
+            Ok(rows)
+        })
+    }
+    /// Sealed payloads of this account's sends to `destination` that may not have a row in the
+    /// profile yet: queued, submitting, or accepted and not yet stored.
+    pub fn unsettled_send_payloads(
+        &self,
+        account: &str,
+        destination: &str,
+    ) -> Result<Vec<Vec<u8>>> {
+        self.control(account, |db| {
+            let mut statement = db.prepare(concat!(
+                "SELECT payload FROM outbox WHERE destination=?1 AND length(payload)>0 ",
+                "AND (state IN ('queued','submitting') OR (state='accepted' ",
+                "AND NOT EXISTS(SELECT 1 FROM runtime WHERE key='send-projected:'||outbox.id))) ",
+                "ORDER BY created_at,id LIMIT 100"
+            ))?;
+            let rows = statement
+                .query_map([destination], |r| r.get(0))?
+                .collect::<rusqlite::Result<_>>()?;
             Ok(rows)
         })
     }

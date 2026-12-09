@@ -1,6 +1,7 @@
 //! Recoverable encrypted metadata receipts and post-projection cursor commits.
 use crate::*;
 use rusqlite::OptionalExtension;
+use wechat_error::codes;
 impl Store {
     pub fn stage_metadata(&self, account: &str, id: &str, sealed: &[u8]) -> Result<()> {
         self.control(account, |db| {
@@ -35,12 +36,21 @@ impl Store {
             Ok(())
         })
     }
-    /// Queued exact contact lookups for versioned personal remarks, oldest first.
-    pub fn contact_remark_refreshes(&self, account: &str) -> Result<Vec<(String, Vec<u8>)>> {
+    /// Queued contact lookups, oldest first: exact lookups for versioned
+    /// personal remarks (`contact-remark-refresh:`) and WeCom lookups and
+    /// label fetches (`openim-refresh:`, `openim-labels:`). One read serves
+    /// both queues, so an idle worker pass costs no extra statement.
+    pub fn queued_lookups(&self, account: &str) -> Result<Vec<(String, Vec<u8>)>> {
         self.control(account, |db| {
-            let mut q = db.prepare(
-                "SELECT key,value FROM runtime WHERE key GLOB 'contact-remark-refresh:*' ORDER BY rowid LIMIT 8",
-            )?;
+            // Each queue gets its own share of the one read, so neither can
+            // keep the other out.
+            let mut q = db.prepare(concat!(
+                "SELECT key,value FROM (SELECT key,value FROM runtime ",
+                "WHERE key GLOB 'contact-remark-refresh:*' ORDER BY rowid LIMIT 8) ",
+                "UNION ALL SELECT key,value FROM (SELECT key,value FROM runtime ",
+                "WHERE key GLOB 'openim-refresh:*' OR key GLOB 'openim-labels:*' ",
+                "ORDER BY rowid LIMIT 16)",
+            ))?;
             let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
             Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
         })
@@ -96,7 +106,7 @@ impl Store {
             let old: Option<Vec<u8>> = tx.query_row("SELECT payload FROM apply_intents WHERE id=?1", [id], |r| r.get(0)).optional()?;
             if let Some(old) = old {
                 // Retention empties the payload of a batch already applied.
-                if !old.is_empty() && old != payload { bail!("sticker_projection_conflict"); }
+                if !old.is_empty() && old != payload { bail!(codes::STICKER_PROJECTION_CONFLICT); }
                 return Ok(());
             }
             tx.execute("INSERT INTO apply_intents(id,payload,state,created_at,stream) VALUES(?1,?2,'pending',?3,'stickers')", params![id,payload,chrono::Utc::now().to_rfc3339()])?;
@@ -141,7 +151,7 @@ impl Store {
         self.control(account,|db| {
             let tx=db.transaction()?;
             let old: Option<Vec<u8>>=tx.query_row("SELECT payload FROM apply_intents WHERE id=?1",[id],|r|r.get(0)).optional()?;
-            if let Some(old)=old {if !old.is_empty() && old!=payload {bail!("sticker_projection_conflict");}return Ok(());}
+            if let Some(old)=old {if !old.is_empty() && old!=payload {bail!(codes::STICKER_PROJECTION_CONFLICT);}return Ok(());}
             tx.execute("INSERT INTO apply_intents(id,payload,state,created_at,stream) VALUES(?1,?2,'pending',?3,'sticker_packs')",params![id,payload,chrono::Utc::now().to_rfc3339()])?;
             tx.execute("INSERT INTO runtime VALUES('sticker-pack-projection-latest',?1) ON CONFLICT(key) DO UPDATE SET value=excluded.value",[id.as_bytes()])?;
             tx.commit()?;Ok(())

@@ -1,168 +1,290 @@
 ---
-title: 联系人
-description: 查找用户、发送和通过好友申请，以及管理已保存的联系人。
-sourceHash: "4f392487d725"
+title: 查找并管理联系人
+description: 在微信中查找用户，发送和通过好友申请，重命名联系人，并设置隐私选项。
+sourceHash: "d67eaccffadc"
 ---
 
-import { Aside } from '@astrojs/starlight/components';
+import { Aside, Tabs, TabItem } from '@astrojs/starlight/components';
 
-搜索和由此发出的好友申请请使用同一个账号。搜索会返回有效期较短的 `recipientRef`；请妥善保管凭证和申请记录，不要泄露。
+## 查找用户 \{#find-someone}
 
-## 列出已保存的联系人 \{#list-saved-contacts}
+搜索已保存的联系人，或通过微信号在微信中查找某人。已保存联系人的搜索会匹配名称、备注、微信号、标签名称和描述，以及名称或备注的拼音（完整拼音或首字母均可）：输入 `hg` 或 `haogang` 即可找到昊罡。
+
+<Tabs syncKey="client">
+<TabItem label="App">
+
+按 Command/Ctrl+K 开始搜索。在联系人中搜索会打开**好友**。如果对方还不是你的联系人，请使用搜索结果下方的**在微信中添加好友**。
+
+</TabItem>
+<TabItem label="CLI">
 
 ```bash
-wx contacts list
-wx contacts list --all
+wx contacts find Alice
+wx --json contacts search WECHAT_ID
 ```
 
-默认列出已确认的已保存联系人。`--all` 还会包含已缓存的非联系人，以及关系未知的人。对于已缓存的人员，仍可按精确条件读取联系人。
+`search` 会返回用于下一步的 `recipientRef`。它会过期，请尽快使用。
 
-## 查找并添加好友 \{#find-and-add-someone}
+</TabItem>
+<TabItem label="HTTP API">
 
-1. 在已保存的联系人中搜索，或通过微信号搜索某人：
+```http
+POST /v1/accounts/ACCOUNT_ID/search/contacts
+{ "query": "WECHAT_ID" }
+```
 
-   ```bash
-   wx contacts find Alice
-   wx --json contacts search WECHAT_ID
-   ```
+</TabItem>
+</Tabs>
 
-   服务器搜索会返回 `recipientRef`、`displayName` 和 `expiresAt`。显示的名称就是你的搜索词。搜到结果并不代表双方已是好友。如果 `recipientRef` 为 null，则该响应无法发送好友申请。`contactId` 用于标识已保存的联系人。
+搜到并不代表你们已是好友。如果 `recipientRef` 为 null，则无法用该结果发送好友申请。
 
-2. 使用返回的引用发送附带留言的好友申请：
+## 发送好友申请 \{#send-a-friend-request}
 
-   ```bash
-   wx --json contacts requests send RECIPIENT_REF \
-     --message "你好，我是 Alice" --idempotency-key add-alice-1
-   ```
+<Tabs syncKey="client">
+<TabItem label="App">
 
-   命令会返回一个 `kind: "contact_mutation"` 的操作。如果响应丢失，请保留操作 ID 和幂等键。复用该键即可跟踪原始操作。
+在联系人名片上选择**添加联系人**。应用会查找此人，并显示打招呼内容和隐私选项。只有选择**发送申请**后才会真正发出。
 
-3. 列出收到和发出的申请记录：
+</TabItem>
+<TabItem label="CLI">
 
-   ```bash
-   wx contacts requests list
-   wx contacts requests list --direction incoming --actionable
-   wx --json contacts requests get REQUEST_ID
-   ```
+```bash
+wx --json contacts requests send RECIPIENT_REF \
+  --message "你好，我是 Alice" --idempotency-key add-alice-1
+```
+
+如果响应丢失，请使用相同的键再次运行同一命令。这样申请只会生效一次。
+
+</TabItem>
+<TabItem label="HTTP API">
+
+```http
+POST /v1/accounts/ACCOUNT_ID/contact-requests
+Idempotency-Key: add-alice-1
+
+{ "recipientRef": "RECIPIENT_REF", "message": "你好，我是 Alice" }
+```
+
+响应是一个操作。请通过 `GET /v1/accounts/ACCOUNT_ID/account-operations/OPERATION_ID` 跟踪它。如果你丢失了操作 ID，可以按键在 `contact-mutations/by-idempotency-key?key=add-alice-1` 处查询。
+
+</TabItem>
+</Tabs>
+
+## 添加企业微信联系人 \{#add-a-wecom-contact}
+
+企业微信（WeCom）用户的 ID 以 `@openim` 结尾。你可以添加你所在某个群聊中的用户，或收到其企业微信联系人名片的用户。
+
+<Tabs syncKey="client">
+<TabItem label="CLI">
+
+```bash
+wx --json contacts search MEMBER_ID@openim --group GROUP_ID@chatroom
+wx --json contacts requests send RECIPIENT_REF \
+  --message "你好，我是 Alice" --idempotency-key add-wecom-1
+```
+
+</TabItem>
+<TabItem label="HTTP API">
+
+```http
+POST /v1/accounts/ACCOUNT_ID/search/contacts
+{ "query": "MEMBER_ID@openim", "groupId": "GROUP_ID@chatroom" }
+```
+
+对于企业微信名片，请通过 `GET /v1/accounts/ACCOUNT_ID/messages/MESSAGE_ID` 读取名片消息。其 `summary.recipientRef` 的用法相同。发送申请请使用 `POST /contact-requests`，方法同上。
+
+</TabItem>
+</Tabs>
+
+搜索结果中会有 `"source": "wecom"`。如果不指定群聊，只有账号已经查找过的企业微信用户才能搜到，否则会失败并返回 `wecom_context_required`。
+
+微信会直接添加此人，或将你的打招呼内容作为申请发送。已完成操作的 `result.wecomOutcome` 会说明是哪一种：`added`（微信同步后，此人会出现在你的联系人中）或 `request_sent`（已发送申请）。
 
 ## 通过或删除 \{#accept-or-remove}
 
-通过你刚查看过的那个版本的申请：
+<Tabs syncKey="client">
+<TabItem label="App">
+
+好友申请显示在通讯录侧边栏中，通讯录图标会统计需要处理的收到申请数量。在申请上选择**通过好友申请**即可通过。
+
+</TabItem>
+<TabItem label="CLI">
+
+请先读取申请。其 `version` 即为要传给 `--expected-version` 的值：
 
 ```bash
+wx contacts requests list --direction incoming --actionable
+wx --json contacts requests get REQUEST_ID
 wx contacts requests accept REQUEST_ID --expected-version VERSION \
   --idempotency-key accept-alice-1
 ```
 
-如果记录已发生变化，会返回 `stale_contact_request`；请重新读取后再做决定。服务器返回的“已通过”与已确认的联系人关系是两种不同的状态。联系人同步流会确认你们是否已成为好友。
+</TabItem>
+<TabItem label="HTTP API">
 
-删除某个申请的全部本地记录，或删除一位已有的联系人：
+```http
+POST /v1/accounts/ACCOUNT_ID/contact-requests/REQUEST_ID/accept
+Idempotency-Key: accept-alice-1
 
-```bash
-wx contacts requests delete REQUEST_ID --expected-version VERSION \
-  --idempotency-key delete-alice-history-1
-wx contacts remove CONTACT_ID --idempotency-key remove-alice-1
+{ "expectedVersion": "VERSION" }
 ```
 
-删除本地记录不会撤回已发送的申请，也不会通知对方你已拒绝。删除联系人会保留你的聊天记录；对方自行管理其联系人列表。
+</TabItem>
+</Tabs>
 
-## 在应用中 \{#in-the-app}
+如果申请在你读取之后发生了变化，通过操作会被拒绝。请在做决定前重新读取申请。
 
-按下侧边栏搜索框或 Command/Ctrl+K 即可聚焦搜索。标签页分为 **全部**、**好友**、**其他人**、**群聊** 和 **消息**。在通讯录中搜索会打开“好友”；点击通讯录旁的 + 会打开“其他人”，用于添加好友。在“全部”中输入时，也会在“其他人”下搜索已缓存的人员。服务器搜索结果显示在 **在微信中添加好友** 下。好友显示“联系人”；已确认不是好友的人显示“尚未成为好友”；关系未知的人则在搜索中带有“来自本地聊天记录”的来源标签。
+要删除联系人，或删除申请的本地记录：
 
-每个分组都独立加载，并各自带有 **加载更多** 按钮。消息结果会显示原始日期和时间（如果可用，按你本地的时区显示）。选择“消息”可打开会话，选择“详情”可打开共享的联系人名片。
+<Tabs syncKey="client">
+<TabItem label="App">
 
-好友申请显示在通讯录侧边栏中。打开“聊天”时，通讯录图标还会显示待处理的收到好友申请数量。已保存的联系人或群聊可通过“消息”打开会话。鼠标悬停或键盘聚焦到联系人行时，还会显示“详情”。隐私更新请参阅[隐私](#privacy)。
+打开该联系人，选择**删除联系人**。应用会要求你确认。
 
-已保存的联系人列表只包含有好友关系记录的人。关系未知的已缓存人员，仍可从其联系人名片发消息或添加。**添加联系人** 会先在微信中查找此人，然后打开好友申请留言和隐私选项；只有你选择 **发送申请** 后才会真正发送。
+</TabItem>
+<TabItem label="CLI">
 
-## HTTP 与 Rust \{#http-and-rust}
+```bash
+wx contacts remove CONTACT_ID
+wx contacts requests delete REQUEST_ID --expected-version VERSION
+```
 
-以下路径均相对于 `/v1/accounts/ACCOUNT_ID/`：
+</TabItem>
+<TabItem label="HTTP API">
 
-| 方法和路径 | 用途 |
-| --- | --- |
-| `GET contacts` | 列出已确认的已保存联系人；默认为 `relation=friend` |
-| `GET contacts?relation=all` | 包含所有已缓存的人员；`unknown` 和 `non_contact` 可分别选择这些类别 |
-| `POST search/contacts` | 使用 `{ "query": "WECHAT_ID" }` 搜索 |
-| `GET contact-requests` | 分页查看收到和发出的记录；支持 `direction`、`actionable`、`search`、`limit`、`cursor` |
-| `GET contact-requests/ID` | 查看记录及其当前 `version` |
-| `POST contact-requests` | 使用 `recipientRef` 和 `message` 发送申请 |
-| `POST contact-requests/ID/accept` | 使用 `expectedVersion` 通过申请 |
-| `DELETE contact-requests/ID` | 使用 `expectedVersion` 删除本地记录 |
-| `DELETE contacts/ID` | 删除已保存的联系人 |
-| `GET contact-mutations/by-idempotency-key?key=KEY` | 恢复原始操作 |
+```http
+DELETE /v1/accounts/ACCOUNT_ID/contacts/CONTACT_ID
+DELETE /v1/accounts/ACCOUNT_ID/contact-requests/REQUEST_ID
+```
 
-翻页使用 `nextCursor` 时，请保持 `relation` 和搜索文本不变，因为筛选会在分页之前进行。“好友”标签页使用已保存好友的默认设置；“其他人”则搜索本地其他关系类别。
+删除申请记录也需要 `expectedVersion`。两者都不需要 `Idempotency-Key`：重复发送任一请求都会得到相同的结果，因此如果不确定是否已生效，再发送一次即可。
 
-读取需要 `read` 权限；修改以及按键恢复操作需要 `admin` 权限。每次修改都必须提供 `Idempotency-Key`。使用返回的 ID，通过 `GET operations/ID` 跟踪操作。结果不确定的操作会停在 `needs_review`；恢复操作从不会自动重新发送。
+</TabItem>
+</Tabs>
 
-协议 crate 提供带类型的搜索、发送、通过和删除操作。profile crate 读取官方格式的申请记录，并应用分阶段、带版本检查的修改。守护进程负责协调凭据、幂等性和同步；当守护进程管理该 profile 时，应用应使用其 API。
-
-<Aside title="使用提示">
-已验证通过微信号搜索。官方客户端提供手机号搜索，但手机号格式以及受隐私设置影响的结果尚未在此验证。不支持邮箱搜索和范围较广的昵称目录搜索。“申请已发送”表示已记录一次成功的发送，并不能证明该申请在服务器上仍处于待处理状态。通过好友申请不会授予 OpenClaw 访问权限。
-</Aside>
+删除联系人会保留你的聊天记录。对方自行管理其联系人列表。企业微信联系人的删除方式相同，微信同步此变更后，该联系人会从你的联系人中消失。
 
 ## 重命名联系人 \{#rename-a-contact}
 
-你为联系人设置的私人名称（微信称之为备注）会代替对方自己设置的名称，以 `displayName` 的形式显示。
+备注是你为联系人设置的私人名称，会代替对方设置的名称。
 
-在应用中，打开好友的联系人名片，在 **备注** 中输入。停止输入或离开该栏后会自动保存，标题处依次显示 **正在保存…**、**正在与微信同步…**，最后显示 **已保存**。清空输入框即可删除备注。使用 CLI：
+<Tabs syncKey="client">
+<TabItem label="App">
+
+打开好友的联系人名片，在**备注**中输入。停止输入或离开该栏后会自动保存。清空输入框即可删除备注。
+
+</TabItem>
+<TabItem label="CLI">
 
 ```bash
 wx contacts set CONTACT_ID --remark "Monster"
 wx contacts set CONTACT_ID --clear-remark
 ```
 
-`wx --json contacts get CONTACT_ID` 会显示 `remark` 和 `displayName`。微信接受修改后，新名称要过几秒钟才会出现；在此之前，该联系人的 `remarkPending` 为 `true`。修改隐私设置和名称请分开执行命令。
+</TabItem>
+<TabItem label="HTTP API">
+
+```http
+PATCH /v1/accounts/ACCOUNT_ID/contacts/CONTACT_ID
+
+{ "remark": "Monster", "expectedVersion": "PRIVACY_VERSION" }
+```
+
+`PRIVACY_VERSION` 为该联系人的 `privacyVersion`。将备注设为 `null` 即可清除。
+
+</TabItem>
+</Tabs>
+
+新名称可能需要几秒钟才会显示。在此之前，该联系人显示 `remarkPending: true`。企业微信联系人不显示 `remarkPending`：其备注会在微信将该联系人信息同步回来时出现，操作也会在那时完成。
+
+## 标签 \{#labels}
+
+标签（tags）用于为联系人分组，例如“家人”或“工作”。你可以创建、重命名和删除标签，并为好友选择标签。标签通过其 ID 来指定，ID 可在 `list` 的输出中看到。
+
+<Tabs syncKey="client">
+<TabItem label="CLI">
+
+```bash
+wx contacts labels list
+wx contacts labels create "Book club"
+wx contacts labels rename 7 "Readers"
+wx contacts labels delete 7
+wx contacts set CONTACT_ID --labels 7,9
+wx contacts set CONTACT_ID --clear-labels
+```
+
+</TabItem>
+<TabItem label="HTTP API">
+
+```http
+GET /v1/accounts/ACCOUNT_ID/contact-labels
+POST /v1/accounts/ACCOUNT_ID/contact-labels           { "name": "Book club" }
+PATCH /v1/accounts/ACCOUNT_ID/contact-labels/7        { "name": "Readers" }
+DELETE /v1/accounts/ACCOUNT_ID/contact-labels/7
+PATCH /v1/accounts/ACCOUNT_ID/contacts/CONTACT_ID     { "labelIds": [7, 9], "expectedVersion": "PRIVACY_VERSION" }
+```
+
+每项修改都会返回一个操作。创建、重命名和删除标签都不需要 `Idempotency-Key`，修改联系人的标签或其他设置也不需要。创建完成后，标签的 ID 和名称位于 `result.label` 中。`labelIds` 会替换联系人的全部标签；传入 `[]` 即可全部移除。每位联系人都有一个 `labels` 列表，其中包含每个标签的 ID 和名称。
+
+</TabItem>
+</Tabs>
+
+标签名不能为空，不能超过 36 个字符（一个表情符号算作两个字符），也不能包含 `、，；,;`，重命名时也不能使用其他标签已有的名称。联系人的 `labels` 会在稍后更新，即微信将该联系人的信息发回之后。删除标签会将其从所有联系人中移除。与官方客户端相同，企业微信联系人没有标签：设置标签会失败，并返回 `wecom_labels_unsupported`。
+
+重试标签修改是安全的。创建已有标签名称时会返回该标签（`result.reused` 为 true），而不会再新建一个；将标签重命名为当前名称不会产生任何变化；删除已经不存在的标签会返回 `contact_label_not_found`（404），重试时可将其视为已完成。重试会对照已保存的标签列表进行检查，该列表会在每次修改后从微信重新获取，包括回复丢失或被拒绝的修改。
+
+微信不会通知其他设备上对标签的重命名或删除。以下情况下会重新获取标签列表：守护进程启动时、你自己做出修改后、联系人使用了守护进程不认识的标签时，以及运行 `wx contacts labels refresh`（`POST /v1/accounts/ACCOUNT_ID/contact-labels/refresh`）时。
+
+## 个人信息 \{#profile-details}
+
+每位联系人还带有其微信个人信息中显示的详情：`gender`（性别）、`region`（地区：微信发送的国家代码、省和市）、`signature`（个性签名）、`source`（你添加对方的途径）和 `addedAt`（添加时间）。对方未设置的详情为 `null`。`wx contacts get CONTACT_ID` 会显示这些内容。升级后，待账号同步追上进度，旧版本保存的好友会分批获取其详情。
 
 ## 隐私 \{#privacy}
 
-在联系人名片中可以选择“仅聊天”、“不让对方看我的朋友圈”和“不看对方的朋友圈”。可以从联系人的“详情”按钮、搜索结果或好友申请中打开名片。发送申请或通过申请时会一并提交初始设置。对于已是好友的人，修改会自动保存；“隐私”标题会显示修改正在保存、已保存还是需要重试。删除联系人需要确认，并会保留聊天记录。
+隐私有三个选项：**仅聊天**、**不让对方看我的朋友圈**和**不看对方的朋友圈**。可以在发送或通过申请时设置，也可以之后为好友修改。未指定的选项默认为完全访问，两个隐藏选项均为关闭。
 
-### 通过 CLI 修改隐私设置 \{#change-privacy-from-the-cli}
+<Tabs syncKey="client">
+<TabItem label="App">
 
-读取当前设置：
+可以从联系人的**详情**按钮、群聊中成员的头像、会话详情中的群成员、搜索结果或好友申请中打开联系人名片。对于已是好友的人，每次修改都会自动保存。**隐私**标题会显示修改是正在保存、已保存还是需要重试。
+
+</TabItem>
+<TabItem label="CLI">
+
+只修改你指定的选项：
 
 ```bash
-wx --json contacts get CONTACT_ID
+wx contacts set CONTACT_ID --chats-only true
 ```
 
-响应包含 `privacy` 及其 `privacyVersion`。只修改你指定的选项：
+其他两项请使用 `--hide-my-posts true|false` 和 `--hide-their-posts true|false`。若要在申请时设置隐私，请在 `contacts requests send` 或 `contacts requests accept` 中加入相同的参数。
 
-```bash
-wx contacts set CONTACT_ID --chats-only true \
-  --idempotency-key privacy-alice-1
-```
+</TabItem>
+<TabItem label="HTTP API">
 
-未指定的参数会保留其当前值。其他设置请使用 `--hide-my-posts true|false` 和 `--hide-their-posts true|false`。命令会在提交前保存解析后的设置。复用同一个键会跟踪最初的那次修改，即使之后已有更新的设置。
+请提交完整的 `privacy` 对象和该联系人当前的 `privacyVersion`：
 
-发送新申请或通过申请时，同样的可选参数用于设置初始隐私。未指定的初始选项使用默认设置：默认为“全部可见”，两个隐藏选项均为关闭。切换为“仅聊天”会保留两个隐藏选项的选择，因此切换回来时可以恢复。
+```http
+PATCH /v1/accounts/ACCOUNT_ID/contacts/CONTACT_ID
 
-### 隐私 API 与 Rust \{#privacy-api-and-rust}
-
-读取和刷新联系人需要 `read` 权限；修改需要所选账号的 `admin` 权限。路径相对于 `/v1/accounts/ACCOUNT_ID/`：
-
-| 方法和路径 | 用途 |
-| --- | --- |
-| `GET contacts` | 列出联系人，并在可用时返回 `privacy` 和 `privacyVersion`。 |
-| `GET contacts/CONTACT_ID` | 读取联系人，包括 `remark`、`privacy` 和 `privacyVersion`。在较早的修改仍在生效时，`privacyPending` 或 `remarkPending` 为 `true`。 |
-| `POST contacts/CONTACT_ID/refresh` | 同时刷新联系人详情和隐私设置。轮询返回的操作，然后再读取该联系人。 |
-| `PATCH contacts/CONTACT_ID` | 使用 `expectedVersion`（即联系人的 `privacyVersion`）更新 `privacy` 或 `remark`；需要 `Idempotency-Key` |
-
-PATCH 请求可以提供完整的隐私设置值，或提供备注，二者只能择一：
-
-```json
 {
   "privacy": { "chatsOnly": true, "hideMyPosts": false, "hideTheirPosts": false },
-  "expectedVersion": "PRIVACY_VERSION_FROM_CONTACT"
+  "expectedVersion": "PRIVACY_VERSION"
 }
 ```
 
-```json
-{ "remark": "Monster", "expectedVersion": "PRIVACY_VERSION_FROM_CONTACT" }
-```
+</TabItem>
+</Tabs>
 
-将 `remark` 设为 `null` 即可清除备注。其他联系人字段保持不变。版本过期会返回 `stale_contact_privacy`；在决定是否再次修改前，请先重新读取该联系人。若好友没有 `privacy` 或 `privacyVersion`，`privacyUnavailable` 会说明原因：`contact_privacy_unresolved` 表示需先刷新联系人，`ordinary_contact_required` 表示这类联系人无法编辑。返回的操作会区分服务器已接受与已保存联系人中已确认这两种状态。
+<Aside title="使用提示">
+- 如果好友没有 `privacyVersion`，请先刷新该联系人。某些类型的联系人无法编辑。
+- 联系人修改不需要幂等键。如果不确定某次修改是否已生效，请重新读取该联系人，然后以其当前的 `privacyVersion` 重新提交。
+- 搜索仅支持微信号。不支持邮箱和昵称搜索，手机号查找尚未验证。
+- “已发送”表示申请已被记录，并不能证明该申请在微信中仍处于待处理状态。
+- 删除申请记录不会撤销申请，也不会通知对方。
+- 通过好友申请不会授予 OpenClaw 访问其聊天的权限。请参见[OpenClaw 访问权限](/openclaw/access/)。
+- 企业微信申请只提供**不看对方的朋友圈**选项。选择另外两项会失败并返回 `wecom_privacy_unsupported`。
+- 通过企业微信用户的申请尚未在微信中测试。
+</Aside>
 
-Rust 协议 crate 提供 `ContactPrivacySettings`、`contact_remark_request`、请求构建器以及关联的响应解码。核心 crate 提供 `ContactUpdate` 和 `update_contact`，负责协调幂等性、账号归属和已保存联系人的确认。在 OpenClaw 中，私有的所有者会话可以通过 `wechat_contacts` 的 list、find 和 get 查看可用的设置。
+所有参数请参阅 [`wx contacts` 参考](/reference/cli/contacts/)，所有路由请参阅[联系人 HTTP 参考](/reference/http/contacts/)。

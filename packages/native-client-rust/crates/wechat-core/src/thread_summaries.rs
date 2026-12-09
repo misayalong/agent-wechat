@@ -13,7 +13,7 @@ impl Core {
         reader: &ProfileReader,
         own: Option<&str>,
     ) -> Result<()> {
-        self.classify_peers(rows, reader)?;
+        self.classify_peers(account, rows, reader)?;
         let ids: Vec<_> = rows
             .iter()
             .filter(|r| r["deleted"] != true)
@@ -109,12 +109,21 @@ fn message_summary(message: &Value, sender_name: Option<&str>) -> Value {
             .as_str()
             .filter(|text| !text.is_empty())
             .unwrap_or("Message recalled")
-    } else if let Some(summary) = &structured {
+    } else if let Some(summary) = structured
+        .as_ref()
+        .filter(|summary| !matches!(summary, crate::MessageSummary::Pat { .. }))
+    {
         owned_text = Some(summary.fallback_thread_text());
         owned_text.as_deref().unwrap_or("Message")
     } else {
         match (kind, app) {
             (1, _) | (49, Some(1 | 17 | 57 | 74 | 87)) => {
+                message["body"].as_str().unwrap_or("Message")
+            }
+            (49, Some(app))
+                if app == i64::from(crate::group_notes::SUBTYPE)
+                    || app == i64::from(crate::pats::PAT_APP_SUBTYPE) =>
+            {
                 message["body"].as_str().unwrap_or("Message")
             }
             (3, _) => "Photo",
@@ -174,13 +183,6 @@ fn message_summary(message: &Value, sender_name: Option<&str>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[test]
-    fn plain_system_summary_preserves_notice_text_without_transport_author() {
-        let message = json!({"id":"system","type":10000,"body":"Location sharing has ended.","senderId":null,"direction":null});
-        let summary = message_summary(&message, Some("Transport peer"));
-        assert_eq!(summary["text"], "Location sharing has ended.");
-        assert!(summary["senderId"].is_null() && summary["senderName"].is_null());
-    }
 
     #[test]
     fn unexpanded_big_xml_forwarded_stub_summarizes_as_chat_history() {

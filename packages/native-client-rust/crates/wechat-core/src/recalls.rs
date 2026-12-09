@@ -3,6 +3,7 @@ use crate::{message_id, Core};
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::{json, Value};
 use std::{collections::BTreeSet, sync::Arc};
+use wechat_error::codes;
 use wechat_profile::ProfileReader;
 use wechat_protocol::wire::AddMessage;
 use wechat_store::RecallMarker;
@@ -65,11 +66,11 @@ fn occurrence(revoke: roxmltree::Node<'_, '_>) -> Option<i64> {
 }
 fn notice(revoke: roxmltree::Node<'_, '_>, name: &str) -> Result<Option<String>> {
     let text = child(revoke, name)
-        .map(|node| leaf(node).context("unsupported_recall_notice"))
+        .map(|node| leaf(node).context(codes::UNSUPPORTED_RECALL_NOTICE))
         .transpose()?
         .filter(|text| !text.is_empty());
     if text.as_deref().is_some_and(|text| !valid_notice(text)) {
-        bail!("unsupported_recall_notice");
+        bail!(codes::UNSUPPORTED_RECALL_NOTICE);
     }
     Ok(text)
 }
@@ -90,7 +91,7 @@ pub(crate) fn incoming_recall(message: &AddMessage, own: &str) -> Result<Option<
     {
         // The supported official row is a result, not evidence that its same-row
         // shape is a wire command. Keep that unverified wire form staged.
-        bail!("unsupported_recall_wire_form");
+        bail!(codes::UNSUPPORTED_RECALL_WIRE_FORM);
     }
     if message.message_type != 10002 {
         return Ok(None);
@@ -130,9 +131,10 @@ pub(crate) fn incoming_recall(message: &AddMessage, own: &str) -> Result<Option<
             .filter(|node| node.is_element())
             .all(|node| node.tag_name().namespace().is_none()
                 && node.tag_name().name() == "revokemsg"),
-        "unsupported_recall_control"
+        codes::UNSUPPORTED_RECALL_CONTROL
     );
-    let revoke = child(doc.root_element(), "revokemsg").context("unsupported_recall_control")?;
+    let revoke =
+        child(doc.root_element(), "revokemsg").context(codes::UNSUPPORTED_RECALL_CONTROL)?;
     ensure!(
         revoke
             .children()
@@ -147,7 +149,7 @@ pub(crate) fn incoming_recall(message: &AddMessage, own: &str) -> Result<Option<
                         | "revoketime"
                         | "announcement_id"
                 )),
-        "unsupported_recall_control"
+        codes::UNSUPPORTED_RECALL_CONTROL
     );
     for name in [
         "session",
@@ -163,7 +165,7 @@ pub(crate) fn incoming_recall(message: &AddMessage, own: &str) -> Result<Option<
                 .filter(|n| n.is_element() && n.tag_name().name() == name)
                 .count()
                 <= 1,
-            "unsupported_recall_control"
+            codes::UNSUPPORTED_RECALL_CONTROL
         );
     }
     if let Some(announcement) = child(revoke, "announcement_id") {
@@ -176,24 +178,24 @@ pub(crate) fn incoming_recall(message: &AddMessage, own: &str) -> Result<Option<
                     .children()
                     .all(|node| node.is_text() && node.text().is_some_and(str::is_empty))
                 && child(revoke, "revoketime").is_none(),
-            "unsupported_recall_control"
+            codes::UNSUPPORTED_RECALL_CONTROL
         );
     }
-    let thread = leaf(child(revoke, "session").context("unsupported_recall_control")?)
-        .context("unsupported_recall_control")?;
+    let thread = leaf(child(revoke, "session").context(codes::UNSUPPORTED_RECALL_CONTROL)?)
+        .context(codes::UNSUPPORTED_RECALL_CONTROL)?;
     ensure!(
         !thread.is_empty()
             && thread.len() <= 512
             && !thread.chars().any(|c| c.is_control() || c.is_whitespace()),
-        "unsupported_recall_control"
+        codes::UNSUPPORTED_RECALL_CONTROL
     );
     ensure!(
         thread == message.peer || (message.from == own && message.to == own),
-        "recall_target_thread_mismatch"
+        codes::RECALL_TARGET_THREAD_MISMATCH
     );
-    let server = leaf(child(revoke, "newmsgid").context("unsupported_recall_control")?)
+    let server = leaf(child(revoke, "newmsgid").context(codes::UNSUPPORTED_RECALL_CONTROL)?)
         .and_then(|s| exact_server(s.trim()))
-        .context("unsupported_recall_target_identity")?;
+        .context(codes::UNSUPPORTED_RECALL_TARGET_IDENTITY)?;
     Ok(Some(IncomingRecall {
         thread,
         server,
@@ -300,7 +302,7 @@ impl Core {
     ) -> Result<RecallMarker> {
         ensure!(
             replacement_text.is_none_or(valid_notice),
-            "unsupported_recall_notice"
+            codes::UNSUPPORTED_RECALL_NOTICE
         );
         let control = if self
             .store
@@ -312,7 +314,7 @@ impl Core {
                 parsed.thread == thread
                     && parsed.server == server
                     && parsed.replacement_text.as_deref() == replacement_text,
-                "recall_control_target_mismatch"
+                codes::RECALL_CONTROL_TARGET_MISMATCH
             );
             Some(wechat_store::RecallControl {
                 receipt,
@@ -338,6 +340,8 @@ impl Core {
         // Other confirmed operations still keep their receipt when the native
         // profile cannot be read or written.
         let known = source.as_ref().ok().and_then(|s| s.as_ref());
+        // A recalled pat's row is deleted, which its event says.
+        let removes_row = known.is_some_and(|(id, _)| self.is_pat_message(account, id));
         let marker = self.store.record_recall_with_control(
             account,
             thread,
@@ -347,13 +351,14 @@ impl Core {
             recalled_at,
             origin,
             control,
+            removes_row,
         )?;
-        ensure!(!marker.awaits_sync_command(), "recall_sync_pending");
+        ensure!(!marker.awaits_sync_command(), codes::RECALL_SYNC_PENDING);
         source?;
         self.project_recall_with_notice(account, &marker, receipt, replacement_text)?;
         self.store
             .recall_marker(account, thread, server)?
-            .context("recall_marker_missing")
+            .context(codes::RECALL_MARKER_MISSING)
     }
 
     /// Mask the recalled message until the journaled command can settle the recall.
@@ -406,7 +411,7 @@ impl Core {
         server: &str,
     ) -> Result<Option<(String, i64)>> {
         let messages = reader.messages_by_server_id(thread, server, None)?;
-        ensure!(messages.len() <= 1, "recall_target_ambiguous");
+        ensure!(messages.len() <= 1, codes::RECALL_TARGET_AMBIGUOUS);
         messages
             .into_iter()
             .next()
@@ -418,13 +423,13 @@ impl Core {
         let sealed = self
             .store
             .runtime(account, &key)?
-            .context("recall_control_receipt_missing")?;
+            .context(codes::RECALL_CONTROL_RECEIPT_MISSING)?;
         let own = self
             .profile_username(account)?
-            .context("recall_control_account_missing")?;
+            .context(codes::RECALL_CONTROL_ACCOUNT_MISSING)?;
         let payload = self.vault.open_record(account, &key, &sealed)?;
         let message = wechat_protocol::wire::decode_add_message(&payload, &own)?;
-        incoming_recall(&message, &own)?.context("recall_control_receipt_invalid")
+        incoming_recall(&message, &own)?.context(codes::RECALL_CONTROL_RECEIPT_INVALID)
     }
     fn retained_recall_notice(
         &self,
@@ -440,7 +445,7 @@ impl Core {
         let control = self.recall_control(account, &receipt)?;
         ensure!(
             control.thread == marker.thread_id && control.server == marker.server_id,
-            "recall_control_target_mismatch"
+            codes::RECALL_CONTROL_TARGET_MISMATCH
         );
         Ok(control.replacement_text)
     }
@@ -459,7 +464,7 @@ impl Core {
         reader: &ProfileReader,
     ) -> Result<Option<String>> {
         let messages = reader.messages_by_server_id(&marker.thread_id, &marker.server_id, None)?;
-        ensure!(messages.len() <= 1, "recall_target_ambiguous");
+        ensure!(messages.len() <= 1, codes::RECALL_TARGET_AMBIGUOUS);
         // Settled text is read from the official message. A receipt is only a
         // recovery input while that row is missing or unfinished.
         if let Some(message) = messages
@@ -515,8 +520,14 @@ impl Core {
         receipt: &str,
         transient_notice: Option<&str>,
     ) -> Result<()> {
+        let (thread, server) = (&marker.thread_id, &marker.server_id);
         self.store
-            .begin_recall_projection(account, &marker.thread_id, &marker.server_id)?;
+            .begin_recall_projection(account, thread, server)?;
+        if self.project_pat_recall(account, marker, receipt)? {
+            return self
+                .store
+                .finish_recall_projection(account, thread, server, "applied");
+        }
         let notice = self.recall_projection_notice(account, marker)?;
         let notice = notice
             .as_deref()
@@ -599,7 +610,7 @@ impl Core {
                             .peer
                             .as_ref()
                             .is_none_or(|thread| thread == &marker.thread_id),
-                    "recall_source_thread_mismatch"
+                    codes::RECALL_SOURCE_THREAD_MISMATCH
                 );
                 if marker.server_id == server || pending {
                     return Ok(Some(marker));
@@ -649,7 +660,7 @@ impl Core {
             self.profile_username(account)?.as_deref(),
         )?;
         if self.observe_profile_recall(account, &msg)?.is_some() {
-            bail!("message_recalled");
+            bail!(codes::MESSAGE_RECALLED);
         }
         if let Some(app) = crate::quotes::message_app(&msg) {
             if let Some((server, _)) = app.reference {
@@ -659,7 +670,7 @@ impl Core {
                         .recall_marker(account, thread, &server)?
                         .is_some()
                     {
-                        bail!("message_recalled");
+                        bail!(codes::MESSAGE_RECALLED);
                     }
                     for original in reader.messages_by_server_id(
                         thread,
@@ -667,7 +678,7 @@ impl Core {
                         self.profile_username(account)?.as_deref(),
                     )? {
                         if self.observe_profile_recall(account, &original)?.is_some() {
-                            bail!("message_recalled");
+                            bail!(codes::MESSAGE_RECALLED);
                         }
                     }
                 }
@@ -682,7 +693,9 @@ impl Core {
         own: Option<&str>,
         reader: &wechat_profile::ProfileReader,
     ) -> Result<Value> {
-        self.normalize_recalled_with_quote_status(account, msg, own, reader, None, false)
+        self.normalize_recalled_with_quote_status(
+            account, msg, own, reader, None, None, false, true,
+        )
     }
 
     pub(crate) fn normalize_recalled_batch<'a>(
@@ -715,7 +728,7 @@ impl Core {
         reader: &'a wechat_profile::ProfileReader,
         enrich_quotes: bool,
     ) -> Result<impl Iterator<Item = Result<Value>> + 'a> {
-        ensure!(messages.len() <= 200, "invalid_recall_query");
+        ensure!(messages.len() <= 200, codes::INVALID_RECALL_QUERY);
         let current: Vec<_> = messages
             .iter()
             .filter_map(|message| {
@@ -744,6 +757,7 @@ impl Core {
             .into_iter()
             .filter(|target| !recalled.contains(target))
             .collect();
+        let payments = crate::payments::PaymentStatuses::load(reader, &messages);
         reader.visit_messages_by_server_ids::<anyhow::Error>(&missing, own, |original| {
             // Normal rows need no second per-target journal read. An official
             // recall or a pending own row still uses the existing observer to
@@ -776,11 +790,14 @@ impl Core {
                 own,
                 reader,
                 Some(quoted_recalled),
+                Some(&payments),
                 marker_absent,
+                false,
             )
         }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn normalize_recalled_with_quote_status(
         &self,
         account: &str,
@@ -788,7 +805,9 @@ impl Core {
         own: Option<&str>,
         reader: &wechat_profile::ProfileReader,
         quoted_status: Option<bool>,
+        payments: Option<&crate::payments::PaymentStatuses>,
         marker_absent: bool,
+        include_card_recipient_ref: bool,
     ) -> Result<Value> {
         let recalled = if marker_absent {
             None
@@ -827,11 +846,13 @@ impl Core {
         } else {
             None
         };
-        let payment =
-            (recalled.is_none() && crate::payments::payment_message(&msg)).then(|| msg.clone());
+        let enrich = (recalled.is_none() && crate::message_enrichment::needs_enrichment(&msg))
+            .then(|| msg.clone());
         let mut value = crate::profile::normalized_message(account, msg, own, reader.generation())?;
-        if let Some(payment) = payment {
-            crate::payments::apply_saved_status(reader, &payment, &mut value);
+        if let Some(original) = enrich {
+            crate::payments::add_saved_status(reader, payments, &original, &mut value);
+            let card_ref = include_card_recipient_ref;
+            self.enrich_normalized(account, reader, &original, own, card_ref, &mut value);
         }
         if let Some(marker) = recalled {
             value["threadId"] = json!(marker.thread_id);
@@ -853,6 +874,7 @@ impl Core {
             if let Some(object) = value.as_object_mut() {
                 object.remove("location");
                 object.remove("summary");
+                object.remove("chatHistory");
             }
             value["appMessageType"] = Value::Null;
             value["mentions"] =

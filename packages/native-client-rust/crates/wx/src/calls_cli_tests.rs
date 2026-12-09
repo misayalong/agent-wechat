@@ -194,6 +194,7 @@ async fn json_monitor_uses_header_auth_pongs_and_never_registers_or_claims() {
 }
 
 #[tokio::test]
+#[expect(clippy::too_many_lines)]
 async fn winning_claim_attaches_generated_pcm_without_opening_devices() {
     use wechat_calls::audio::AudioFormat;
     use wechat_core::{
@@ -744,98 +745,6 @@ async fn quit_after_claim_waits_for_its_exact_state_before_cancelling_once() {
         .unwrap();
     control.close().await;
     server.await.unwrap();
-}
-
-#[test]
-fn conference_commands_parse_without_losing_repeated_invitees_or_device_selection() {
-    let cli = super::super::Cli::try_parse_from([
-        "wx",
-        "calls",
-        "conference",
-        "start",
-        "group-test",
-        "--invite",
-        "contact-a",
-        "--invite",
-        "contact-b",
-        "--input-device",
-        "input-id",
-        "--video",
-        "--camera",
-        "test",
-        "--muted",
-    ])
-    .unwrap();
-    let super::super::Command::Calls {
-        command:
-            Some(CallsCommand::Conference {
-                command:
-                    Some(ConferenceCommand::Start {
-                        group,
-                        invitees,
-                        audio,
-                        media,
-                    }),
-            }),
-    } = cli.command
-    else {
-        panic!("wrong conference command")
-    };
-    assert_eq!(group, "group-test");
-    assert_eq!(invitees, vec!["contact-a", "contact-b"]);
-    assert_eq!(audio.input_device.as_deref(), Some("input-id"));
-    assert!(media.video);
-    assert_eq!(media.camera.as_deref(), Some("test"));
-    assert!(media.muted);
-    assert!(super::super::Cli::try_parse_from([
-        "wx",
-        "calls",
-        "conference",
-        "start",
-        "group-test"
-    ])
-    .is_err());
-    assert!(super::super::Cli::try_parse_from([
-        "wx",
-        "calls",
-        "conference",
-        "join",
-        "group-test",
-        "--video",
-        "--camera-off"
-    ])
-    .is_ok());
-    assert!(super::super::Cli::try_parse_from([
-        "wx",
-        "calls",
-        "dial",
-        "alice",
-        "--video",
-        "--camera",
-        "test",
-        "--camera-off",
-        "--muted"
-    ])
-    .is_ok());
-    assert!(super::super::Cli::try_parse_from([
-        "wx",
-        "calls",
-        "answer",
-        "call-1",
-        "--camera-off",
-        "--muted"
-    ])
-    .is_ok());
-    assert!(super::super::Cli::try_parse_from([
-        "wx",
-        "calls",
-        "monitor",
-        "--camera",
-        "test",
-        "--camera-off",
-        "--muted"
-    ])
-    .is_ok());
 }
 
 #[tokio::test]

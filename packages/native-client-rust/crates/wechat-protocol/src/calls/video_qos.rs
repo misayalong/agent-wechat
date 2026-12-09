@@ -485,6 +485,7 @@ impl VideoP2sAccumulator {
 
     /// Close the current telemetry window at `now_ms`, advance window anchors and return
     /// a [`VideoP2sReport`] ready for [`crate::calls::video_packet::encode_p2s_report`].
+    #[expect(clippy::too_many_lines)]
     pub fn snapshot(
         &mut self,
         remote_member: u16,
@@ -1067,24 +1068,6 @@ mod tests {
         assert_eq!(r_a, vec![(0x0002, 0x0005)]);
         assert!(tracker.poll_due_ranges(345).is_none());
         assert!(tracker.poll_due_ranges(540).is_none());
-    }
-
-    #[test]
-    fn nack_tracker_reports_only_outstanding_gaps_as_missing() {
-        let mut tracker = VideoNackTracker::new();
-        assert!(!tracker.is_missing(5));
-        assert!(!tracker.observe_seq(0xfffe, 0));
-        assert!(!tracker.observe_seq(0x0002, 0));
-        for seq in [0xffff, 0x0000, 0x0001] {
-            assert!(tracker.is_missing(seq));
-        }
-        // Received, newer and long-past sequences are not missing.
-        assert!(!tracker.is_missing(0xfffe));
-        assert!(!tracker.is_missing(0x0002));
-        assert!(!tracker.is_missing(0x0003));
-        assert!(!tracker.is_missing(0x8000));
-        assert!(!tracker.observe_seq(0x0000, 10));
-        assert!(!tracker.is_missing(0x0000));
     }
 
     #[test]

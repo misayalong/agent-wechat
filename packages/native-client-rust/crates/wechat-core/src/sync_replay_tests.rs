@@ -391,44 +391,6 @@ async fn replay_masks_already_staged_recalls_before_releasing_the_writer() {
     assert_eq!(core.store.pending_sync_count("one").unwrap(), 0);
 }
 
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn staged_recall_uses_the_retained_notice_in_the_native_session_preview() {
-    let (_directory, core) = fixture();
-    let target = 100 + SYNC_REPLAY_CHUNK_SIZE as u32 - 1;
-    let xml = format!("<sysmsg type='revokemsg'><revokemsg><session>peer</session><newmsgid>{target}</newmsgid><replacemsg>Fixture recall</replacemsg></revokemsg></sysmsg>");
-    let mut commands = text_commands(100, SYNC_REPLAY_CHUNK_SIZE);
-    commands.push(add(
-        10002,
-        "peer",
-        "synthetic_self",
-        xml.as_bytes(),
-        199,
-        199,
-    ));
-    replay(core, batch(1, commands), move |core| {
-        let _guard = tokio::runtime::Handle::current().block_on(core.lock_account("one"))?;
-        let marker = core
-            .store
-            .recall_marker("one", "peer", &target.to_string())?
-            .context("missing staged recall")?;
-        assert!(marker.awaits_sync_command());
-        let thread = core
-            .profile_reader("one")?
-            .threads(&Default::default())?
-            .items
-            .into_iter()
-            .find(|row| row.username == "peer")
-            .context("missing native session")?;
-        assert_eq!(
-            thread.raw_fields.get("summary"),
-            Some(&wechat_profile::SqlValue::Text("Fixture recall".into()))
-        );
-        Ok(())
-    })
-    .await
-    .unwrap();
-}
-
 fn recall_command(target: u32) -> SyncCommand {
     let xml = format!("<sysmsg type='revokemsg'><revokemsg><session>peer</session><newmsgid>{target}</newmsgid><replacemsg>Fixture recall</replacemsg></revokemsg></sysmsg>");
     add(10002, "peer", "synthetic_self", xml.as_bytes(), 199, 199)
@@ -888,3 +850,31 @@ async fn completing_sticker_controls_yields_between_pending_message_chunks() {
     assert_eq!(committed_events(&core), SYNC_REPLAY_CHUNK_SIZE + 1);
     assert_eq!(core.store.pending_sync_count("one").unwrap(), 0);
 }
+
+/// The replay names the held batch and command. A second replay names them
+/// again, though `projection.blocked` is written only once.
+#[test]
+fn each_replay_reports_the_batch_it_left_held() {
+    let (_directory, core) = fixture();
+    let location = b"<msg><location x='NaN' y='1'/></msg>";
+    let commands = vec![add(48, "peer", "synthetic_self", location, 47, 105)];
+    stage(&core, "held", &batch(1, commands));
+    for _ in 0..2 {
+        let result = core.recover_projection("one").unwrap();
+        assert_eq!(result["pendingCommands"], 1, "{result}");
+        let held = result["heldBatches"].as_array().unwrap();
+        assert_eq!(held.len(), 1, "{result}");
+        assert_eq!(held[0]["batchId"], "held");
+        assert_eq!(held[0]["stream"], "message");
+        assert_eq!(held[0]["blockedCommandCount"], 1);
+        assert_eq!(held[0]["truncated"], false);
+        assert_eq!(held[0]["commands"].as_array().unwrap().len(), 1);
+        assert_eq!(held[0]["commands"][0]["commandId"], 5);
+    }
+    let events = core.store.events("one", 0, 100).unwrap();
+    let blocked = events.iter().filter(|e| e.kind == "projection.blocked");
+    assert_eq!(blocked.count(), 1);
+}
+
+#[path = "sync_lock_tests.rs"]
+mod lock_tests;

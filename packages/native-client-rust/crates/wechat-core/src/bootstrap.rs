@@ -1,9 +1,49 @@
 //! Managed fresh profiles use only the accepted account credential generation.
 use super::*;
 use std::path::Path;
+use wechat_error::codes;
 use wechat_profile::{
     KeyFile, OfficialHomeBootstrap, ProfileLocation, ReadOptions, SavedLoginProjection,
 };
+
+/// Creates a managed account's new official home and returns its location,
+/// database keys and creation report. The daemon always creates it with
+/// [`initialize_managed_home`]; test fixtures may copy a prepared one.
+pub(super) type CreateManagedHome<'a> = &'a dyn Fn(
+    &Path,
+    &OfficialHomeBootstrap,
+    &[u8],
+    &[u8],
+    &SavedLoginProjection<'_>,
+) -> Result<(ProfileLocation, KeyFile, Value)>;
+
+/// Where a managed account's official home goes and the key of its identity
+/// store.
+struct ManagedHome<'a> {
+    path: &'a Path,
+    /// The account directory under `xwechat_files`.
+    directory: &'a str,
+    format_key: &'a [u8],
+}
+
+/// [`wechat_profile::initialize_official_home_with_login`] as a
+/// [`CreateManagedHome`].
+pub(super) fn initialize_managed_home(
+    home: &Path,
+    input: &OfficialHomeBootstrap,
+    password: &[u8],
+    format_key: &[u8],
+    saved_login: &SavedLoginProjection<'_>,
+) -> Result<(ProfileLocation, KeyFile, Value)> {
+    let (location, keys, report) = wechat_profile::initialize_official_home_with_login(
+        home,
+        input,
+        password,
+        format_key,
+        saved_login,
+    )?;
+    Ok((location, keys, serde_json::to_value(report)?))
+}
 impl Core {
     pub fn configure_profile_format_key(&self, key: &[u8]) -> Result<()> {
         if key.len() != 16 {
@@ -71,8 +111,8 @@ impl Core {
     /// stop the account: they are logged and retried on the next start.
     fn convert_created_profile_to_wal(&self, account: &str) {
         let result = (|| -> Result<Value> {
-            let Ok(gate) = self.gate(account)?.try_lock_owned() else {
-                bail!("account_busy");
+            let Some(gate) = self.gate(account)?.try_lock() else {
+                bail!(codes::ACCOUNT_BUSY);
             };
             let (location, keys) = self.profile_location_keys(account)?;
             let options = self.write_options(account, "managed-wal-conversion")?;
@@ -117,6 +157,15 @@ impl Core {
         account: &str,
         state: &AccountState,
     ) -> Result<Value> {
+        self.ensure_managed_profile_with(account, state, &initialize_managed_home)
+    }
+    /// `ensure_managed_profile`, creating a missing home with `create`.
+    pub(super) fn ensure_managed_profile_with(
+        &self,
+        account: &str,
+        state: &AccountState,
+        create: CreateManagedHome<'_>,
+    ) -> Result<Value> {
         let record = self.store.account(account)?;
         let pending = self.store.runtime(account, "profile-bootstrap")?.is_some();
         if !pending && self.populated_profile(account)? {
@@ -124,12 +173,12 @@ impl Core {
             return Ok(json!({"state":"existing"}));
         }
         if record.storage_mode != "managed" {
-            bail!("fresh_profile_requires_managed_storage");
+            bail!(codes::FRESH_PROFILE_REQUIRES_MANAGED_STORAGE);
         }
         let accepted_cipher = self
             .store
             .runtime(account, "account-state")?
-            .context("auth_required")?;
+            .context(codes::AUTH_REQUIRED)?;
         let accepted_hash = format!("{:x}", Sha256::digest(&accepted_cipher));
         if self.store.runtime(account, "logged-out")?.is_some()
             || self
@@ -138,7 +187,7 @@ impl Core {
                 .as_deref()
                 != Some(accepted_hash.as_bytes())
         {
-            bail!("accepted_profile_credentials_required");
+            bail!(codes::ACCEPTED_PROFILE_CREDENTIALS_REQUIRED);
         }
         if state.database_password.len() != 32 {
             return Ok(json!({"state":"pending","reason":"login_database_password_required"}));
@@ -154,52 +203,12 @@ impl Core {
         let directory = wechat_profile::official_account_directory(&state.own_username, state.uin)?;
         self.store
             .put_runtime(account, "profile-bootstrap", b"initializing")?;
-        let mut report = None;
-        let (location, keys) = if !self.populated_profile(account)? {
-            let (location, keys, value) = wechat_profile::initialize_official_home_with_login(
-                &record.profile_path,
-                &OfficialHomeBootstrap {
-                    username: state.own_username.clone(),
-                    uin: state.uin,
-                    device_id: state.device.device_id.clone(),
-                    global_values: vec![],
-                },
-                &state.database_password,
-                &format_key,
-                &SavedLoginProjection {
-                    auto_auth_key: &state.auto_auth_key,
-                    cookie: &state.cookie,
-                    key_info: &state.key_info,
-                    auto_login_flag: 3,
-                    pc_account_name: None,
-                    local_device_id64: None,
-                },
-            )?;
-            report = Some(value);
-            (location, keys)
-        } else {
-            // Resume a published bootstrap only after independently checking its
-            // protected account identity. Never replace a partially present tree.
-            let saved =
-                wechat_profile::read_profile_saved_login(&record.profile_path, &format_key, true)?;
-            if saved.identity.username != state.own_username
-                || saved.identity.uin != state.uin
-                || saved.identity.request_device_id()? != state.device.device_id
-            {
-                bail!("account_identity_mismatch");
-            }
-            let location =
-                ProfileLocation::new(record.profile_path.join("xwechat_files").join(&directory))?;
-            let keys = wechat_profile::keys_from_password(
-                location.clone(),
-                &state.database_password,
-                ReadOptions {
-                    stopped_or_consistent_snapshot: true,
-                    ..Default::default()
-                },
-            )?;
-            (location, keys)
+        let home = ManagedHome {
+            path: &record.profile_path,
+            directory: &directory,
+            format_key: &format_key,
         };
+        let (location, keys, report) = self.managed_home(account, &home, state, create)?;
         let keys_path = self
             .store
             .root
@@ -247,6 +256,57 @@ impl Core {
             json!({"state":"created","databases":keys.databases.len(),"encrypted":true,"savedLogin":true,"officialStartupVerified":false,"layout":report}),
         )
     }
+    /// Create the managed account's official home with `create`, or resume
+    /// one an interrupted bootstrap already published, after independently
+    /// checking its protected account identity. A partially present tree is
+    /// never replaced. Returns the creation report only for a new home.
+    fn managed_home(
+        &self,
+        account: &str,
+        home: &ManagedHome<'_>,
+        state: &AccountState,
+        create: CreateManagedHome<'_>,
+    ) -> Result<(ProfileLocation, KeyFile, Option<Value>)> {
+        if !self.populated_profile(account)? {
+            let (location, keys, report) = create(
+                home.path,
+                &OfficialHomeBootstrap {
+                    username: state.own_username.clone(),
+                    uin: state.uin,
+                    device_id: state.device.device_id.clone(),
+                    global_values: vec![],
+                },
+                &state.database_password,
+                home.format_key,
+                &SavedLoginProjection {
+                    auto_auth_key: &state.auto_auth_key,
+                    cookie: &state.cookie,
+                    key_info: &state.key_info,
+                    auto_login_flag: 3,
+                    pc_account_name: None,
+                    local_device_id64: None,
+                },
+            )?;
+            return Ok((location, keys, Some(report)));
+        }
+        let saved = wechat_profile::read_profile_saved_login(home.path, home.format_key, true)?;
+        if saved.identity.username != state.own_username
+            || saved.identity.uin != state.uin
+            || saved.identity.request_device_id()? != state.device.device_id
+        {
+            bail!(codes::ACCOUNT_IDENTITY_MISMATCH);
+        }
+        let location = ProfileLocation::new(home.path.join("xwechat_files").join(home.directory))?;
+        let keys = wechat_profile::keys_from_password(
+            location.clone(),
+            &state.database_password,
+            ReadOptions {
+                stopped_or_consistent_snapshot: true,
+                ..Default::default()
+            },
+        )?;
+        Ok((location, keys, None))
+    }
     pub(super) fn ensure_account_sync_store(
         &self,
         account: &str,
@@ -278,7 +338,7 @@ impl Core {
         if self.store.account(account)?.storage_mode != "managed"
             || !self.store.native_profile_creation_receipt(account)?
         {
-            bail!("profile_sync_store_missing");
+            bail!(codes::PROFILE_SYNC_STORE_MISSING);
         }
         let iv = match self.store.runtime(account, purpose)? {
             Some(sealed) => self.vault.open_record(account, purpose, &sealed)?.to_vec(),
